@@ -52,13 +52,25 @@ export function SecurityWorkspace({
   const loadEmbeds = async () => {
     const requestId = ++embedRequestId.current;
     const res = await api.listEmbeds();
-    if (requestId === embedRequestId.current) setEmbeds(res.embeds);
+    if (requestId === embedRequestId.current) {
+      setEmbeds(res.embeds);
+      setCreatedEmbed((current) =>
+        current && res.embeds.some((embed) => embed.id === current.id) ? current : null
+      );
+    }
   };
 
   useEffect(() => {
     setCreatedEmbed((current) => current && reports.some((report) => report.id === current.reportId) ? current : null);
     loadEmbeds().catch(() => {});
   }, [reports]);
+
+  useEffect(() => {
+    setCreatedEmbed((current) =>
+      current && (!current.roleId || roles.some((role) => role.id === current.roleId)) ? current : null
+    );
+    setEmbRoleId((current) => current && roles.some((role) => role.id === current) ? current : "");
+  }, [roles]);
 
   const handleCreateRole = async () => {
     if (creatingRole || !roleName.trim()) return;
@@ -114,6 +126,8 @@ export function SecurityWorkspace({
     try {
       await api.deleteRole(role.id);
       if (activeRoleId === role.id) onSelectPreviewRole(null);
+      setCreatedEmbed((current) => current?.roleId === role.id ? null : current);
+      setEmbRoleId((current) => current === role.id ? "" : current);
       onSecurityChanged();
       onNotify("Deleted role");
     } catch (err) {

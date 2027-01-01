@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { FairBIDatabase, type MetadataTransaction } from "./db/duckdb";
@@ -206,6 +206,22 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
         instance = (await db.metadataOne<{ instance_id: string }>(
           "SELECT instance_id FROM _bi_reports WHERE id = ?", [report.id]
         ))!.instance_id;
+        await db.metadataExec(
+          "INSERT INTO _bi_rls_roles (id, name, description, permission, rules_json, created_at) VALUES (?, ?, '', 'viewer', '[]', ?)",
+          ["role_mig", "Migration Role", now]
+        );
+        await db.metadataExec(
+          "INSERT INTO _bi_measures (id, name, table_name, kind, expression, format, description, created_at) VALUES (?, 'Rev', 'quarters', 'duckdb', 'SUM(revenue)', 'currency', '', ?)",
+          ["msr_mig", now]
+        );
+        await db.metadataExec(
+          "INSERT INTO _bi_settings (key, value_json, updated_at) VALUES ('mig_key', '{\"ok\":true}', ?)",
+          [now]
+        );
+        await db.metadataExec(
+          "INSERT INTO _bi_mcp_logs (id, tool_name, args_json, status, duration_ms, summary, executed_at) VALUES ('mcp_mig', 'ping', '{}', 'ok', 1.5, 'ok', ?)",
+          [now]
+        );
         await db.metadataExec(`
           DROP TABLE _bi_embeds;
           CREATE TABLE _bi_embeds (
@@ -232,11 +248,27 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
       } finally {
         db.close();
       }
+      await chmod(metadataPath, 0o600);
       const token = sign(id, instance);
       const staleToken = sign(staleId, "old_instance");
       expect((await readFile(metadataPath)).includes(token)).toBe(true);
 
       upgraded = await start();
+      expect((await stat(metadataPath)).mode & 0o777).toBe(0o600);
+      expect((await readdir(dir)).some((entry) => entry.startsWith(".fair-bi-embed-upgrade-"))).toBe(false);
+      expect(await upgraded.db.metadataOne("SELECT id, name FROM _bi_rls_roles WHERE id = ?", ["role_mig"])).toEqual({
+        id: "role_mig",
+        name: "Migration Role",
+      });
+      expect(await upgraded.db.metadataOne("SELECT id FROM _bi_measures WHERE id = ?", ["msr_mig"])).toEqual({
+        id: "msr_mig",
+      });
+      expect(await upgraded.db.metadataOne("SELECT key FROM _bi_settings WHERE key = ?", ["mig_key"])).toEqual({
+        key: "mig_key",
+      });
+      expect(await upgraded.db.metadataOne("SELECT id FROM _bi_mcp_logs WHERE id = ?", ["mcp_mig"])).toEqual({
+        id: "mcp_mig",
+      });
       const rows = await upgraded.db.metadataQuery("SELECT * FROM _bi_embeds");
       expect(rows).toEqual([{
         id,
@@ -267,6 +299,74 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
       upgraded = await start();
       expect(await upgraded.db.metadataQuery("SELECT id FROM _bi_embeds")).toEqual([]);
       expect((await request(`/api/embed/${token}`)).status).toBe(404);
+    } finally {
+      upgraded?.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  test("migrates uncheckpointed legacy WAL embed tokens without leaving plaintext in any file", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "fair-bi-embed-wal-"));
+    const sourceDbPath = path.join(dir, "source.duckdb");
+    const sourceMetaPath = `${sourceDbPath}.metadata.duckdb`;
+    const crashDbPath = path.join(dir, "crash.duckdb");
+    const crashMetaPath = `${crashDbPath}.metadata.duckdb`;
+    const report = makeReport("rpt_wal_migration", "WAL Migration", "vis_wal", "slc_wal");
+    const now = new Date().toISOString();
+    const id = `emb_${randomBytes(16).toString("hex")}`;
+
+    let upgraded: Awaited<ReturnType<typeof createFairBIServer>> | undefined;
+    try {
+      const db = new FairBIDatabase(sourceDbPath);
+      let token: string;
+      try {
+        await db.init();
+        await saveReport(db, report, true);
+        const instance = (await db.metadataOne<{ instance_id: string }>(
+          "SELECT instance_id FROM _bi_reports WHERE id = ?", [report.id]
+        ))!.instance_id;
+        await db.metadataExec(`
+          DROP TABLE _bi_embeds;
+          CREATE TABLE _bi_embeds (
+            id VARCHAR PRIMARY KEY,
+            token VARCHAR NOT NULL UNIQUE,
+            name VARCHAR NOT NULL,
+            report_id VARCHAR NOT NULL,
+            report_instance_id VARCHAR,
+            role_id VARCHAR,
+            allow_filters BOOLEAN DEFAULT TRUE,
+            expires_at VARCHAR,
+            created_at VARCHAR NOT NULL
+          );
+          CHECKPOINT;
+        `);
+        const sig = createHmac("sha256", embedSecret)
+          .update(`${id}:${report.id}:${instance}:::1`)
+          .digest("base64url");
+        token = `fbi_${id.slice(4)}_${sig}`;
+        // Insert without checkpointing so the plaintext token lives in the .wal file.
+        await db.metadataExec(
+          `INSERT INTO _bi_embeds (id, token, name, report_id, report_instance_id, created_at)
+           VALUES (?, ?, 'WAL Share', ?, ?, ?)`,
+          [id, token, report.id, instance, now]
+        );
+        await copyFile(sourceMetaPath, crashMetaPath);
+        await copyFile(`${sourceMetaPath}.wal`, `${crashMetaPath}.wal`);
+      } finally {
+        db.close();
+      }
+      expect((await readFile(`${crashMetaPath}.wal`)).includes(token)).toBe(true);
+
+      upgraded = await createFairBIServer({ dbPath: crashDbPath, port: 0, seed: false, startScheduler: false });
+      expect((await fetch(`http://127.0.0.1:${upgraded.server.port}/api/embed/${token}`)).status).toBe(200);
+      upgraded.stop();
+      upgraded = undefined;
+
+      const crashFiles = (await readdir(dir)).filter((name) => name.startsWith("crash.duckdb") || name.startsWith(".fair-bi-embed-upgrade-"));
+      expect(crashFiles.sort()).toEqual(["crash.duckdb", "crash.duckdb.metadata.duckdb"]);
+      for (const name of crashFiles) {
+        expect((await readFile(path.join(dir, name))).includes(token)).toBe(false);
+      }
     } finally {
       upgraded?.stop();
       await rm(dir, { recursive: true, force: true });

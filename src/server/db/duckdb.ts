@@ -173,6 +173,21 @@ export class FairBIDatabase {
     });
     const conn = await instance.connect();
     let stagingDir: string | undefined;
+    let connClosed = false;
+    let instanceClosed = false;
+    const closeSource = () => {
+      try {
+        if (!connClosed) {
+          connClosed = true;
+          conn.closeSync();
+        }
+      } finally {
+        if (!instanceClosed) {
+          instanceClosed = true;
+          instance.closeSync();
+        }
+      }
+    };
     try {
       const [[name]] = (await conn.runAndReadAll("SELECT current_database()")).getRows();
       const columns = await this.legacyEmbedColumns(conn, String(name));
@@ -183,7 +198,7 @@ export class FairBIDatabase {
       stagingDir = fs.mkdtempSync(path.join(path.dirname(metadataPath), ".fair-bi-embed-upgrade-"));
       const stagedPath = path.join(stagingDir, "metadata.duckdb");
       const source = quoteCatalogIdentifier(String(name));
-      const target = "bi_embed_upgrade";
+      const target = `bi_embed_upgrade_${randomUUID().replaceAll("-", "")}`;
       await conn.run(`SET allowed_directories = [${escapeSqlLiteral(stagingDir)}]`);
       await conn.run("SET enable_external_access = false");
       await conn.run(`ATTACH ${escapeSqlLiteral(stagedPath)} AS ${target}`);
@@ -207,10 +222,12 @@ export class FairBIDatabase {
       await conn.run(`DETACH ${target}`);
       await conn.run(`CHECKPOINT ${source}`);
       fs.chmodSync(stagedPath, fs.statSync(metadataPath).mode & 0o777);
+      // Close the source handle before replacing metadataPath so the swap works
+      // on platforms that lock open files and shutdown cannot touch the new file.
+      closeSource();
       fs.renameSync(stagedPath, metadataPath);
     } finally {
-      conn.closeSync();
-      instance.closeSync();
+      closeSource();
       if (stagingDir) fs.rmSync(stagingDir, { recursive: true, force: true });
     }
   }
