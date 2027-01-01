@@ -3,7 +3,11 @@ import { BarChart3, Calculator, Code2, Database, GitBranch, KeyRound, Network, P
 import type { DatasetTable, LineageGraph, Measure, NumberFormat, Relationship } from "@shared/types";
 import { api } from "@web/lib/api";
 import { errorMessage } from "@web/lib/errors";
-import { defaultMeasureExpression, measureExpressionForKindChange } from "./modelWorkspaceState";
+import {
+  defaultMeasureExpression,
+  measureExpressionForKindChange,
+  measureExpressionPlaceholder,
+} from "./modelWorkspaceState";
 
 interface ModelWorkspaceProps {
   datasets: DatasetTable[];
@@ -495,7 +499,7 @@ export function ModelWorkspace({
             value={msrExpr}
             onChange={(e) => setMsrExpr(e.target.value)}
             rows={2}
-            placeholder='sum("profit") / sum("revenue") * 100'
+            placeholder={measureExpressionPlaceholder(msrKind)}
             className="w-full rounded-xl border border-[#E4E8E0] bg-white p-2.5 font-mono-code text-[11px] focus:border-[#163300] focus:outline-none"
           />
 

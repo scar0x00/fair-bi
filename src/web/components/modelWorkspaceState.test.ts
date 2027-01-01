@@ -7,8 +7,11 @@ import {
 import {
   DEFAULT_DUCKDB_MEASURE_EXPRESSION,
   DEFAULT_TS_MEASURE_EXPRESSION,
+  DUCKDB_MEASURE_PLACEHOLDER,
+  TS_MEASURE_PLACEHOLDER,
   defaultMeasureExpression,
   measureExpressionForKindChange,
+  measureExpressionPlaceholder,
 } from "./modelWorkspaceState";
 
 describe("default semantic measure expressions (issue #19)", () => {
@@ -33,6 +36,19 @@ describe("default semantic measure expressions (issue #19)", () => {
     const sql = compileDuckDbMeasure(DEFAULT_DUCKDB_MEASURE_EXPRESSION);
     expect(sql).toContain('SUM("profit")');
     expect(sql).toContain('NULLIF(SUM("revenue"), 0)');
+  });
+
+  test("TypeScript default keeps the sign of the margin for negative profit", () => {
+    expect(evalTsMeasure(DEFAULT_TS_MEASURE_EXPRESSION, [{ revenue: 200, profit: -50 }])).toBe(-25);
+  });
+
+  test("expression placeholders are valid for their own kind only", () => {
+    expect(measureExpressionPlaceholder("ts")).toBe(TS_MEASURE_PLACEHOLDER);
+    expect(measureExpressionPlaceholder("duckdb")).toBe(DUCKDB_MEASURE_PLACEHOLDER);
+    expect(() => validateMeasure("ts", TS_MEASURE_PLACEHOLDER)).not.toThrow();
+    expect(() => validateMeasure("duckdb", DUCKDB_MEASURE_PLACEHOLDER)).not.toThrow();
+    // Regression: the TS-style hint used to be shown in DuckDB mode, where it is rejected.
+    expect(() => validateMeasure("duckdb", TS_MEASURE_PLACEHOLDER)).toThrow();
   });
 
   test("the previous Math.max() default is still rejected by the safe parser", () => {

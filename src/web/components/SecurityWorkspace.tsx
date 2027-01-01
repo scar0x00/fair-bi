@@ -119,7 +119,8 @@ export function SecurityWorkspace({
   const handleDeleteEmbed = async (id: string) => {
     try {
       await api.deleteEmbed(id);
-      await loadEmbeds();
+      // The embed was revoked; a list refresh failure should not imply revocation failed.
+      await loadEmbeds().catch(() => {});
       onNotify("Revoked embed link");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to revoke embed link"));

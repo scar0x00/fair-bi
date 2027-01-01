@@ -242,7 +242,9 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
     setSyncingId(id);
     try {
       const res = await api.syncConnector(id);
-      await loadConnectors();
+      // The sync succeeded; a list refresh failure must not report it as failed
+      // or skip refreshing the dataset catalog.
+      await loadConnectors().catch(() => {});
       onDataChanged();
       onNotify(`Synced ${res.rowCount} rows into DuckDB table "${res.connector.targetTable}" in ${res.durationMs} ms`);
     } catch (err) {
@@ -256,7 +258,7 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
   const handleDeleteConnector = async (id: string) => {
     try {
       await api.deleteConnector(id);
-      await loadConnectors();
+      await loadConnectors().catch(() => {});
       onNotify("Deleted connector");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to delete connector"));

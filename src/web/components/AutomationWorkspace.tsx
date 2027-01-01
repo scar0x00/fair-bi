@@ -84,6 +84,10 @@ export function AutomationWorkspace({
     setAlerts(aRes.alerts);
   };
 
+  // After a successful mutation, a failed list refresh must not be reported as a
+  // failed mutation (that would invite retries and duplicate schedules/alerts).
+  const refreshAfterMutation = () => load().catch(() => {});
+
   useEffect(() => {
     load().catch(() => {});
   }, []);
@@ -104,7 +108,7 @@ export function AutomationWorkspace({
         enabled: true,
       });
       setSchName("");
-      await load();
+      await refreshAfterMutation();
       onNotify("Scheduled Bun TS query refresh created");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to create schedule"));
@@ -116,7 +120,7 @@ export function AutomationWorkspace({
   const handleToggleSchedule = async (sch: QuerySchedule) => {
     try {
       await api.updateSchedule(sch.id, { enabled: !sch.enabled });
-      await load();
+      await refreshAfterMutation();
       onNotify(sch.enabled ? "Paused schedule" : "Resumed schedule");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to update schedule"));
@@ -126,7 +130,7 @@ export function AutomationWorkspace({
   const handleDeleteSchedule = async (id: string) => {
     try {
       await api.deleteSchedule(id);
-      await load();
+      await refreshAfterMutation();
       onNotify("Removed schedule");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to delete schedule"));
@@ -148,7 +152,7 @@ export function AutomationWorkspace({
       });
       setAltName("");
       setAltWebhook("");
-      await load();
+      await refreshAfterMutation();
       onNotify("Threshold alert created and evaluated");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to create alert"));
@@ -174,7 +178,7 @@ export function AutomationWorkspace({
   const handleDeleteAlert = async (id: string) => {
     try {
       await api.deleteAlert(id);
-      await load();
+      await refreshAfterMutation();
       onNotify("Removed alert");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to delete alert"));

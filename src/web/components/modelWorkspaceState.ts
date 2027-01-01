@@ -13,6 +13,17 @@ export function defaultMeasureExpression(kind: Measure["kind"]): string {
 }
 
 /**
+ * Placeholder hint for an empty expression field. TS and DuckDB use different
+ * aggregate argument syntax, so the hint must match the selected kind.
+ */
+export const TS_MEASURE_PLACEHOLDER = `sum("profit") / sum("revenue") * 100`;
+export const DUCKDB_MEASURE_PLACEHOLDER = `SUM(profit) / NULLIF(SUM(revenue), 0) * 100`;
+
+export function measureExpressionPlaceholder(kind: Measure["kind"]): string {
+  return kind === "duckdb" ? DUCKDB_MEASURE_PLACEHOLDER : TS_MEASURE_PLACEHOLDER;
+}
+
+/**
  * When the user switches between TS and DuckDB measure kinds, replace the
  * prefilled placeholder only if they have not customized it yet.
  */
