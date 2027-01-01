@@ -1,8 +1,24 @@
 import { useEffect, useRef, useState } from "react";
-import { Code, Copy, ExternalLink, Eye, Lock, Plus, Share2, Shield, Trash2 } from "lucide-react";
-import type { CreatedEmbedLink, DatasetTable, EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
+import { Code, Copy, ExternalLink, Eye, Lock, Pencil, Plus, Share2, Shield, Trash2, X } from "lucide-react";
+import type { CreatedEmbedLink, DatasetTable, EmbedLink, Report, RlsRole } from "@shared/types";
 import { api } from "@web/lib/api";
 import { errorMessage } from "@web/lib/errors";
+import type { NotifyFn } from "@web/lib/toast";
+import {
+  MAX_ROLE_RULES,
+  ROLE_OPERATORS,
+  addRuleDraft,
+  cancelRoleEdit,
+  changeRuleTable,
+  emptyRoleForm,
+  parseRuleValues,
+  removeRuleDraft,
+  roleFormForEdit,
+  roleFormPayload,
+  updateRuleDraft,
+  validateRoleForm,
+  type RoleFormState,
+} from "./securityWorkspaceState";
 
 interface SecurityWorkspaceProps {
   datasets: DatasetTable[];
@@ -11,7 +27,7 @@ interface SecurityWorkspaceProps {
   activeRoleId: string | null;
   onSelectPreviewRole: (roleId: string | null) => void;
   onSecurityChanged: () => void;
-  onNotify: (msg: string) => void;
+  onNotify: NotifyFn;
 }
 
 export function SecurityWorkspace({
@@ -25,22 +41,18 @@ export function SecurityWorkspace({
 }: SecurityWorkspaceProps) {
   const [embeds, setEmbeds] = useState<EmbedLink[]>([]);
   const [createdEmbed, setCreatedEmbed] = useState<CreatedEmbedLink | null>(null);
-  const [creatingRole, setCreatingRole] = useState(false);
+  const [savingRole, setSavingRole] = useState(false);
+  const [roleForm, setRoleForm] = useState<RoleFormState>(() => emptyRoleForm(datasets));
+  const [roleFormError, setRoleFormError] = useState<string | null>(null);
   const [creatingEmbed, setCreatingEmbed] = useState(false);
-
-  // New Role form
-  const [roleName, setRoleName] = useState("");
-  const [rolePerm, setRolePerm] = useState<"admin" | "editor" | "viewer">("viewer");
-  const [ruleTable, setRuleTable] = useState("sales_enriched");
-  const [ruleCol, setRuleCol] = useState("region");
-  const [ruleOp, setRuleOp] = useState<RlsRule["operator"]>("in");
-  const [ruleVals, setRuleVals] = useState("Europe");
+  const datasetsReady = useRef(datasets.length > 0);
 
   // New Embed form
   const [embName, setEmbName] = useState("");
   const [selectedReportId, setSelectedReportId] = useState("");
   const [embRoleId, setEmbRoleId] = useState("");
   const [embDays, setEmbDays] = useState("30");
+  const [embAllowFilters, setEmbAllowFilters] = useState(true);
   const embedRequestId = useRef(0);
   const reportsById = new Map(reports.map((report) => [report.id, report]));
   const embedReport = reportsById.get(selectedReportId) ?? reports[0];
@@ -70,30 +82,59 @@ export function SecurityWorkspace({
       current && (!current.roleId || roles.some((role) => role.id === current.roleId)) ? current : null
     );
     setEmbRoleId((current) => current && roles.some((role) => role.id === current) ? current : "");
-  }, [roles]);
-
-  const handleCreateRole = async () => {
-    if (creatingRole || !roleName.trim()) return;
-    setCreatingRole(true);
-    const values = ruleVals
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    try {
-      await api.createRole({
-        name: roleName.trim(),
-        permission: rolePerm,
-        description: `RLS rule: ${ruleTable}.${ruleCol} ${ruleOp} (${values.join(", ")})`,
-        rules: values.length > 0 ? [{ tableName: ruleTable, column: ruleCol, operator: ruleOp, values }] : [],
-      });
-      setRoleName("");
-      onSecurityChanged();
-      onNotify(`Created RLS role "${roleName.trim()}"`);
-    } catch (err) {
-      onNotify(errorMessage(err, "Failed to create role"));
-    } finally {
-      setCreatingRole(false);
+    if (roleForm.editingRoleId && !roles.some((role) => role.id === roleForm.editingRoleId)) {
+      setRoleForm(cancelRoleEdit(datasets));
+      setRoleFormError(null);
     }
+  }, [roles, datasets, roleForm.editingRoleId]);
+
+  useEffect(() => {
+    if (datasetsReady.current || datasets.length === 0) return;
+    datasetsReady.current = true;
+    setRoleForm((current) =>
+      !current.editingRoleId && !current.name && current.rules.length === 0
+        ? emptyRoleForm(datasets)
+        : current
+    );
+  }, [datasets]);
+
+  const handleSaveRole = async () => {
+    if (savingRole) return;
+    const validationError = validateRoleForm(roleForm);
+    if (validationError) {
+      setRoleFormError(validationError);
+      onNotify(validationError, "error");
+      return;
+    }
+    setSavingRole(true);
+    setRoleFormError(null);
+    const payload = roleFormPayload(roleForm);
+    try {
+      if (roleForm.editingRoleId) {
+        const { role } = await api.updateRole(roleForm.editingRoleId, payload);
+        onNotify(`Updated role "${role.name}"`);
+      } else {
+        const { role } = await api.createRole(payload);
+        onNotify(`Created RLS role "${role.name}"`);
+      }
+      setRoleForm(emptyRoleForm(datasets));
+      onSecurityChanged();
+    } catch (err) {
+      onNotify(errorMessage(err, roleForm.editingRoleId ? "Failed to update role" : "Failed to create role"), "error");
+    } finally {
+      setSavingRole(false);
+    }
+  };
+
+  const handleEditRole = (role: RlsRole) => {
+    setRoleForm(roleFormForEdit(role));
+    setRoleFormError(null);
+    onNotify(`Editing role "${role.name}"`);
+  };
+
+  const handleCancelEdit = () => {
+    setRoleForm(cancelRoleEdit(datasets));
+    setRoleFormError(null);
   };
 
   const handleCreateEmbed = async () => {
@@ -104,7 +145,7 @@ export function SecurityWorkspace({
         name: embName.trim() || `${embedReport.name} Embed`,
         reportId: embedReport.id,
         roleId: embRoleId || null,
-        allowFilters: true,
+        allowFilters: embAllowFilters,
         expiresInDays: Number(embDays) > 0 ? Number(embDays) : null,
       });
       setCreatedEmbed(embed);
@@ -114,9 +155,9 @@ export function SecurityWorkspace({
       } catch {
         // The embed was created; a list refresh failure should not imply creation failed.
       }
-      onNotify("Created signed embed link");
+      onNotify(embAllowFilters ? "Created signed embed link" : "Created locked embed link");
     } catch (err) {
-      onNotify(errorMessage(err, "Failed to create embed link"));
+      onNotify(errorMessage(err, "Failed to create embed link"), "error");
     } finally {
       setCreatingEmbed(false);
     }
@@ -126,12 +167,16 @@ export function SecurityWorkspace({
     try {
       await api.deleteRole(role.id);
       if (activeRoleId === role.id) onSelectPreviewRole(null);
+      if (roleForm.editingRoleId === role.id) {
+        setRoleForm(emptyRoleForm(datasets));
+        setRoleFormError(null);
+      }
       setCreatedEmbed((current) => current?.roleId === role.id ? null : current);
       setEmbRoleId((current) => current === role.id ? "" : current);
       onSecurityChanged();
       onNotify("Deleted role");
     } catch (err) {
-      onNotify(errorMessage(err, "Failed to delete role"));
+      onNotify(errorMessage(err, "Failed to delete role"), "error");
     }
   };
 
@@ -144,7 +189,7 @@ export function SecurityWorkspace({
       await loadEmbeds().catch(() => {});
       onNotify("Revoked embed link");
     } catch (err) {
-      onNotify(errorMessage(err, "Failed to revoke embed link"));
+      onNotify(errorMessage(err, "Failed to revoke embed link"), "error");
     }
   };
 
@@ -153,20 +198,20 @@ export function SecurityWorkspace({
       await navigator.clipboard.writeText(text);
       onNotify("Copied to clipboard");
     } catch {
-      onNotify("Could not copy to clipboard");
+      onNotify("Could not copy to clipboard", "error");
     }
   };
 
   return (
     <div className="mx-auto grid max-w-6xl gap-5 lg:grid-cols-2">
       {/* Row-Level Security (RLS) Roles */}
-      <section className="flex flex-col rounded-2xl border border-[#E4E8E0] bg-white">
-        <div className="flex items-center justify-between border-b border-[#E4E8E0] px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#E0F0FF] text-[#0B3359]">
+      <section className="flex min-w-0 flex-col rounded-2xl border border-[#E4E8E0] bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E8E0] px-5 py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#E0F0FF] text-[#0B3359]">
               <Shield className="h-4 w-4" />
             </span>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-[15px] font-bold text-[#111813]">RBAC & Row-Level Security</h2>
               <p className="text-[12px] text-[#69756C]">Server-enforced DuckDB row filters per role</p>
             </div>
@@ -182,78 +227,211 @@ export function SecurityWorkspace({
           )}
         </div>
 
-        {/* Add Role Form */}
-        <div className="space-y-2 border-b border-[#E4E8E0] bg-[#FAFBF9] p-4 text-[12px]">
-          <div className="grid grid-cols-3 gap-2">
+        {/* Role & Rule Form */}
+        <div className="space-y-2.5 border-b border-[#E4E8E0] bg-[#FAFBF9] p-4 text-[12px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[12px] font-bold text-[#111813]">
+              {roleForm.editingRoleId ? "Edit role & table rules" : "Create role & table rules"}
+            </h3>
+            {roleForm.editingRoleId && (
+              <span className="rounded-full bg-[#FEF3BA] px-2 py-0.5 text-[10px] font-bold text-[#3C2F00]">
+                Editing
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <input
-              value={roleName}
-              onChange={(e) => setRoleName(e.target.value)}
+              value={roleForm.name}
+              onChange={(event) => {
+                setRoleForm((current) => ({ ...current, name: event.target.value }));
+                setRoleFormError(null);
+              }}
               placeholder="Role name (e.g. APAC Sales)"
-              className="col-span-2 rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
+              aria-label="Role name"
+              className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5 sm:col-span-2"
             />
             <select
-              value={rolePerm}
-              onChange={(e) => setRolePerm(e.target.value as "admin" | "editor" | "viewer")}
-              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
+              value={roleForm.permission}
+              onChange={(event) =>
+                setRoleForm((current) => ({
+                  ...current,
+                  permission: event.target.value as RoleFormState["permission"],
+                }))
+              }
+              aria-label="Role permission"
+              className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
             >
               <option value="viewer">Viewer</option>
               <option value="editor">Editor</option>
               <option value="admin">Admin</option>
             </select>
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <select
-              value={ruleTable}
-              onChange={(e) => {
-                const t = e.target.value;
-                setRuleTable(t);
-                const ds = datasets.find((d) => d.name === t);
-                setRuleCol(ds?.columns[0]?.name ?? "");
-              }}
-              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
-            >
-              {datasets.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={ruleCol}
-              onChange={(e) => setRuleCol(e.target.value)}
-              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5 font-mono-code"
-            >
-              {(datasets.find((d) => d.name === ruleTable)?.columns ?? []).map((c) => (
-                <option key={c.name} value={c.name}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={ruleOp}
-              onChange={(e) => setRuleOp(e.target.value as RlsRule["operator"])}
-              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
-            >
-              <option value="in">IN</option>
-              <option value="eq">=</option>
-              <option value="neq">NOT IN</option>
-            </select>
+          <input
+            value={roleForm.description}
+            onChange={(event) => {
+              setRoleForm((current) => ({ ...current, description: event.target.value }));
+              setRoleFormError(null);
+            }}
+            placeholder="Description (optional)"
+            aria-label="Role description"
+            className="w-full rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
+          />
+
+          <div className="space-y-2">
+            {roleForm.rules.length === 0 && (
+              <p className="rounded-lg border border-dashed border-[#E4E8E0] bg-white px-3 py-2 text-[11px] text-[#69756C]">
+                No rules yet. A role without rules fails closed and blocks every table until a rule is added.
+              </p>
+            )}
+            {roleForm.rules.map((rule, index) => {
+              const tableColumns = datasets.find((dataset) => dataset.name === rule.tableName)?.columns ?? [];
+              const hasTableOption = Boolean(rule.tableName) && datasets.some((dataset) => dataset.name === rule.tableName);
+              const hasColumnOption = Boolean(rule.column) && tableColumns.some((column) => column.name === rule.column);
+              const hasValues = parseRuleValues(rule.valuesText).length > 0;
+              return (
+                <div key={index} className="rounded-xl border border-[#E4E8E0] bg-white p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wide text-[#69756C]">
+                      Rule {index + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRoleForm((current) => removeRuleDraft(current, index));
+                        setRoleFormError(null);
+                      }}
+                      aria-label={`Remove rule ${index + 1}`}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2 py-0.5 text-[10px] font-semibold text-[#69756C] hover:text-[#B42318]"
+                    >
+                      <X className="h-3 w-3" /> Remove
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <select
+                      value={rule.tableName}
+                      onChange={(event) => {
+                        setRoleForm((current) => changeRuleTable(current, index, event.target.value, datasets));
+                        setRoleFormError(null);
+                      }}
+                      aria-label={`Rule ${index + 1} table`}
+                      className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
+                    >
+                      {datasets.length === 0 && !rule.tableName && <option value="">No tables available</option>}
+                      {!hasTableOption && rule.tableName && (
+                        <option value={rule.tableName}>{rule.tableName} (missing table)</option>
+                      )}
+                      {datasets.map((dataset) => (
+                        <option key={dataset.name} value={dataset.name}>
+                          {dataset.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={rule.column}
+                      onChange={(event) => {
+                        setRoleForm((current) => updateRuleDraft(current, index, { column: event.target.value }));
+                        setRoleFormError(null);
+                      }}
+                      aria-label={`Rule ${index + 1} column`}
+                      className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5 font-mono-code"
+                    >
+                      {tableColumns.length === 0 && !rule.column && <option value="">No columns</option>}
+                      {!hasColumnOption && rule.column && (
+                        <option value={rule.column}>{rule.column} (missing column)</option>
+                      )}
+                      {tableColumns.map((column) => (
+                        <option key={column.name} value={column.name}>
+                          {column.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-[7rem_minmax(0,1fr)]">
+                    <select
+                      value={rule.operator}
+                      onChange={(event) => {
+                        setRoleForm((current) =>
+                          updateRuleDraft(current, index, { operator: event.target.value as RoleFormState["rules"][number]["operator"] })
+                        );
+                        setRoleFormError(null);
+                      }}
+                      aria-label={`Rule ${index + 1} operator`}
+                      className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
+                    >
+                      {ROLE_OPERATORS.map((operator) => (
+                        <option key={operator.value} value={operator.value}>
+                          {operator.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      value={rule.valuesText}
+                      onChange={(event) => {
+                        setRoleForm((current) => updateRuleDraft(current, index, { valuesText: event.target.value }));
+                        setRoleFormError(null);
+                      }}
+                      placeholder="Comma-separated values (e.g. Europe, Asia Pacific)"
+                      aria-label={`Rule ${index + 1} values`}
+                      className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
+                    />
+                  </div>
+                  {!hasValues && (
+                    <p className="mt-1.5 text-[10px] text-[#8A5A00]">
+                      No values selected: this table fails closed (denies all rows).
+                    </p>
+                  )}
+                </div>
+              );
+            })}
           </div>
-          <div className="flex gap-2">
-            <input
-              value={ruleVals}
-              onChange={(e) => setRuleVals(e.target.value)}
-              placeholder="Comma-separated values (e.g. Europe, Asia Pacific)"
-              className="flex-1 rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
-            />
+
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={creatingRole}
-              onClick={handleCreateRole}
+              disabled={roleForm.rules.length >= MAX_ROLE_RULES}
+              onClick={() => {
+                setRoleForm((current) => addRuleDraft(current, datasets));
+                setRoleFormError(null);
+              }}
+              className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE] disabled:opacity-60"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Rule
+            </button>
+            <span className="text-[10px] text-[#69756C]">
+              Rules are conjunctive within each connected table group. Unruled tables require an active relationship to a ruled table.
+            </span>
+          </div>
+
+          {roleFormError && (
+            <p role="alert" className="font-semibold text-[#B42318]">
+              {roleFormError}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={savingRole}
+              onClick={handleSaveRole}
               className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
             >
-              <Plus className="h-3.5 w-3.5" /> {creatingRole ? "Adding..." : "Add Role"}
+              {roleForm.editingRoleId ? (
+                <Pencil className="h-3.5 w-3.5" />
+              ) : (
+                <Plus className="h-3.5 w-3.5" />
+              )}
+              {savingRole ? "Saving..." : roleForm.editingRoleId ? "Save Role" : "Add Role"}
             </button>
+            {roleForm.editingRoleId && (
+              <button
+                type="button"
+                disabled={savingRole}
+                onClick={handleCancelEdit}
+                className="rounded-full border border-[#E4E8E0] bg-white px-3 py-1.5 font-semibold text-[#111813] hover:bg-[#F1F3EE] disabled:opacity-60"
+              >
+                Cancel
+              </button>
+            )}
           </div>
         </div>
 
@@ -261,28 +439,50 @@ export function SecurityWorkspace({
         <div className="divide-y divide-[#F1F3EE] p-4">
           {roles.map((r) => {
             const isPreviewing = activeRoleId === r.id;
+            const isEditing = roleForm.editingRoleId === r.id;
             return (
               <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0 last:pb-0">
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-[13px] font-semibold text-[#111813]">{r.name}</span>
                     <span className="rounded-full bg-[#F1F3EE] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#515D54]">
                       {r.permission}
                     </span>
                   </div>
+                  {r.description && (
+                    <p className="mt-0.5 truncate text-[11px] text-[#69756C]">{r.description}</p>
+                  )}
                   <div className="mt-1 flex flex-wrap gap-1">
-                    {r.rules.map((rule, idx) => (
-                      <span
-                        key={idx}
-                        className="rounded-md bg-[#F6F7F5] px-2 py-0.5 font-mono-code text-[10px] text-[#163300]"
-                      >
-                        {rule.tableName}.{rule.column} {rule.operator.toUpperCase()} [{rule.values.join(", ")}]
+                    {r.rules.length === 0 ? (
+                      <span className="rounded-md bg-[#FEF3BA] px-2 py-0.5 font-mono-code text-[10px] text-[#3C2F00]">
+                        No rules · fail-closed
                       </span>
-                    ))}
+                    ) : (
+                      r.rules.map((rule, idx) => (
+                        <span
+                          key={idx}
+                          className="max-w-full break-all rounded-md bg-[#F6F7F5] px-2 py-0.5 font-mono-code text-[10px] text-[#163300]"
+                        >
+                          {rule.tableName}.{rule.column} {rule.operator.toUpperCase()} [{rule.values.join(", ")}]
+                        </span>
+                      ))
+                    )}
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleEditRole(r)}
+                    aria-label={`Edit role ${r.name}`}
+                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
+                      isEditing
+                        ? "border border-[#163300] bg-[#E5F7D4] text-[#163300]"
+                        : "border border-[#E4E8E0] bg-white text-[#111813] hover:bg-[#F1F3EE]"
+                    }`}
+                  >
+                    <Pencil className="h-3 w-3" /> {isEditing ? "Editing" : "Edit"}
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -300,6 +500,7 @@ export function SecurityWorkspace({
                   <button
                     type="button"
                     onClick={() => handleDeleteRole(r)}
+                    aria-label={`Delete role ${r.name}`}
                     className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -312,13 +513,13 @@ export function SecurityWorkspace({
       </section>
 
       {/* Signed Embed Links */}
-      <section className="flex flex-col rounded-2xl border border-[#E4E8E0] bg-white">
-        <div className="flex items-center justify-between border-b border-[#E4E8E0] px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
+      <section className="flex min-w-0 flex-col rounded-2xl border border-[#E4E8E0] bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E8E0] px-5 py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
               <Share2 className="h-4 w-4" />
             </span>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-[15px] font-bold text-[#111813]">Signed Embed Sharing</h2>
               <p className="text-[12px] text-[#69756C]">HMAC-signed read-only links locked to an RLS role</p>
             </div>
@@ -336,12 +537,12 @@ export function SecurityWorkspace({
             placeholder="Share label (e.g. Board Deck Embed - Europe)"
             className="w-full rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
           />
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <select
               value={embedReport?.id ?? ""}
               disabled={!embedReport}
               onChange={(e) => setSelectedReportId(e.target.value)}
-              className="rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
+              className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
             >
               {!embedReport && <option value="">No reports available</option>}
               {reports.map((r) => (
@@ -353,7 +554,7 @@ export function SecurityWorkspace({
             <select
               value={embRoleId}
               onChange={(e) => setEmbRoleId(e.target.value)}
-              className="rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
+              className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
             >
               <option value="">No RLS restriction (Full data)</option>
               {roles.map((r) => (
@@ -363,11 +564,11 @@ export function SecurityWorkspace({
               ))}
             </select>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={embDays}
               onChange={(e) => setEmbDays(e.target.value)}
-              className="flex-1 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
+              className="min-w-0 flex-1 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
             >
               <option value="7">Expires in 7 days</option>
               <option value="30">Expires in 30 days</option>
@@ -383,12 +584,27 @@ export function SecurityWorkspace({
               <Lock className="h-3.5 w-3.5" /> {creatingEmbed ? "Creating..." : "Create Embed"}
             </button>
           </div>
+          <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#E4E8E0] bg-white px-3 py-2 text-[11px] text-[#515D54]">
+            <input
+              type="checkbox"
+              checked={embAllowFilters}
+              onChange={(event) => setEmbAllowFilters(event.target.checked)}
+              aria-label="Allow viewer filters and slicers"
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#163300]"
+            />
+            <span className="min-w-0">
+              <span className="block font-semibold text-[#111813]">Allow viewer filters / slicers</span>
+              <span>When off, the embed is a locked view: viewer filters and slicers are rejected.</span>
+            </span>
+          </label>
           <p className="text-[#69756C]">Each link is shown only when you create it. Copy it before closing the panel.</p>
         </div>
 
         {createdEmbed && (
           <div className="space-y-2 border-b border-[#E4E8E0] bg-[#F1F8EA] p-4 text-[12px]">
-            <p role="status" className="font-semibold text-[#111813]">Embed link created for {createdEmbed.name}</p>
+            <p role="status" className="font-semibold text-[#111813]">
+              Embed link created for {createdEmbed.name} · filters {createdEmbed.allowFilters ? "allowed" : "locked"}
+            </p>
             <input
               aria-label="Embed URL"
               readOnly
@@ -442,13 +658,22 @@ export function SecurityWorkspace({
 
               return (
                 <div key={emb.id} className="space-y-2 py-3 first:pt-0 last:pb-0">
-                  <div className="flex items-start justify-between gap-2">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="text-[13px] font-semibold text-[#111813]">{emb.name}</div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#69756C]">
                         <span>{rptName}</span>
                         <span className="rounded-full bg-[#E0F0FF] px-2 py-0.5 font-semibold text-[#0B3359]">
                           {roleNameLabel}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 font-semibold ${
+                            emb.allowFilters
+                              ? "bg-[#E5F7D4] text-[#163300]"
+                              : "bg-[#F1F3EE] text-[#515D54]"
+                          }`}
+                        >
+                          Filters: {emb.allowFilters ? "Allowed" : "Locked"}
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-[#69756C]">

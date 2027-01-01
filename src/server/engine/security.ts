@@ -112,6 +112,30 @@ export class SecurityEngine {
     return role;
   }
 
+  async updateRole(id: string, input: {
+    name: string;
+    description?: string;
+    permission?: RlsRole["permission"];
+    rules: RlsRule[];
+  }): Promise<RlsRole> {
+    const existing = await this.getRole(id);
+    if (!existing) throw new HttpError(404, "Role not found.");
+    const role: RlsRole = {
+      ...existing,
+      name: input.name.trim(),
+      description: input.description ?? "",
+      permission: input.permission ?? existing.permission,
+      rules: input.rules ?? [],
+    };
+    await this.db.metadataExec(
+      `UPDATE _bi_rls_roles
+       SET name = ?, description = ?, permission = ?, rules_json = ?
+       WHERE id = ?`,
+      [role.name, role.description, role.permission, JSON.stringify(role.rules), id]
+    );
+    return role;
+  }
+
   async deleteRole(id: string): Promise<void> {
     await this.db.metadataExec(`DELETE FROM _bi_rls_roles WHERE id = ${escapeSqlLiteral(id)}`);
   }

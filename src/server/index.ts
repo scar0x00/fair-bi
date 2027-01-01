@@ -1034,9 +1034,14 @@ export async function createFairBIServer(options?: {
         const role = await security.createRole(body);
         return json({ role }, 201);
       }
-      const roleDelMatch = pathname.match(/^\/api\/security\/roles\/([a-zA-Z0-9_-]+)$/);
-      if (roleDelMatch && req.method === "DELETE") {
-        await security.deleteRole(roleDelMatch[1]);
+      const roleMatch = pathname.match(/^\/api\/security\/roles\/([a-zA-Z0-9_-]+)$/);
+      if (roleMatch && req.method === "PUT") {
+        const body = parseInput(schemas.role, await requestJson(req));
+        const role = await security.updateRole(roleMatch[1], body);
+        return json({ role });
+      }
+      if (roleMatch && req.method === "DELETE") {
+        await security.deleteRole(roleMatch[1]);
         return json({ ok: true });
       }
 

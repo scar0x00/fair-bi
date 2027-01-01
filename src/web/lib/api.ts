@@ -230,6 +230,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  updateRole: (
+    id: string,
+    payload: {
+      name: string;
+      description?: string;
+      permission?: "admin" | "editor" | "viewer";
+      rules: RlsRule[];
+    }
+  ) =>
+    request<{ role: RlsRole }>(`/api/security/roles/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
   deleteRole: (id: string) =>
     request<{ ok: boolean }>(`/api/security/roles/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
