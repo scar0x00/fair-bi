@@ -171,6 +171,47 @@ describe("BunQueryEngine safe sandbox diagnostics and pre-error logs (issue #21)
     expect(sanitizedTranspile).not.toContain("secretkey123456");
   });
 
+  test("redacts credential URLs, file:// hosts, and long hex keys in sandbox diagnostics", () => {
+    const cleaned = sanitizeSandboxErrorMessage(
+      "connect postgres://admin:hunter2pass@db.internal:5432/app failed; " +
+        "file://localhost/etc/passwd; key 0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    expect(cleaned).not.toContain("hunter2pass");
+    expect(cleaned).not.toContain("db.internal");
+    expect(cleaned).not.toContain("/etc/passwd");
+    expect(cleaned).not.toContain("0123456789abcdef0123456789abcdef");
+    expect(sanitizeSandboxErrorMessage("see https://example.com/docs@v2 for details")).toBe(
+      "see https://example.com/docs@v2 for details"
+    );
+  });
+
+  test("sanitizer stays linear-time on adversarial multi-megabyte messages (ReDoS guard)", () => {
+    const inputs = [
+      " ".repeat(2_000_000) + "x",
+      "\t ".repeat(1_000_000) + "x",
+      " at x (".repeat(300_000),
+      "-/".repeat(1_000_000),
+      "a://".repeat(500_000),
+    ];
+    const start = performance.now();
+    for (const input of inputs) {
+      expect(sanitizeSandboxErrorMessage(input).length).toBeLessThanOrEqual(MAX_SANDBOX_ERROR_LENGTH);
+    }
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
+  test("huge whitespace-padded user error does not stall the host", async () => {
+    const start = performance.now();
+    const res = await engine.execute({
+      targetTable: "err_redos",
+      persist: false,
+      code: `export default async () => { throw new Error(" ".repeat(3_000_000) + "boom"); }`,
+    });
+    expect(res.status).toBe("error");
+    expect(res.error).toBe("Error: boom");
+    expect(performance.now() - start).toBeLessThan(2_500);
+  });
+
   test("does not leak internal DB exceptions outside the sandbox while keeping user logs", async () => {
     const fakeDb = {
       listUserTables: () => db.listUserTables(),

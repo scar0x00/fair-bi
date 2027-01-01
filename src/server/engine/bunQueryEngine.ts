@@ -9,6 +9,9 @@ const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_LOG_ENTRIES = 100;
 const MAX_LOG_LINE_LENGTH = 1024;
 export const MAX_SANDBOX_ERROR_LENGTH = 500;
+// Raw messages are user-controlled and can be megabytes; clamp before any regex work
+// so redaction stays linear-time regardless of input shape.
+const MAX_SANDBOX_ERROR_INPUT_LENGTH = 2048;
 const DEFAULT_SANDBOX_ERROR = "Query failed in the sandbox.";
 const DEFAULT_TRANSPILE_ERROR = "SyntaxError: TypeScript query could not be compiled.";
 
@@ -33,9 +36,11 @@ export function sanitizeSandboxErrorMessage(
   fallback = DEFAULT_SANDBOX_ERROR
 ): string {
   let cleaned = raw
+    .slice(0, MAX_SANDBOX_ERROR_INPUT_LENGTH)
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+at\s+\S+\s*\([^)]*\)/g, "")
-    .replace(/\bfile:\/\/\/[^\s'"`)\],;]+/gi, "[redacted-path]")
+    .replace(/\bat\s+\S+\s*\([^)]*\)/g, "")
+    .replace(/\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/@'"`]*@[^\s'"`)\],;]*/g, "[redacted-url]")
+    .replace(/\bfile:\/\/[^\s'"`)\],;]*/gi, "[redacted-path]")
     .replace(/\b[A-Za-z]:\\[^\s'"`)\],;]+/g, "[redacted-path]")
     .replace(/\\\\[^\s'"`)\],;]+/g, "[redacted-path]")
     .replace(
@@ -49,6 +54,7 @@ export function sanitizeSandboxErrorMessage(
     )
     .replace(/\bFAIR_BI_[A-Z0-9_]+\s*[:=]\s*['"]?[^\s'"]+['"]?/g, "[redacted-secret]")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\b(?=[A-Fa-f]*\d)[A-Fa-f0-9]{32,}\b/g, "[redacted-secret]")
     .replace(/\benc:v1:[A-Za-z0-9+/=._:-]+/g, "[redacted-secret]")
     .replace(
       /\b(?:api[_-]?key|secret|token|password|passwd|auth(?:orization)?)\s*[:=]\s*['"]?[A-Za-z0-9._~+/=-]{8,}['"]?/gi,
