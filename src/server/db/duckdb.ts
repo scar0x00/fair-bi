@@ -1,4 +1,5 @@
 import { DuckDBInstance, type DuckDBConnection, type DuckDBValue, type DuckDBResultReader } from "@duckdb/node-api";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { HttpError } from "../httpError";
@@ -8,6 +9,7 @@ import path from "node:path";
 import type { ColumnProfile, TableColumn } from "@shared/types";
 
 export const MAX_DATA_ROWS = 50_000;
+export const BLANK_REPORT_INSTANCE_PATTERN = String.raw`[[:space:]\p{Z}\x{FEFF}]*`;
 
 export const lockedDuckDBOptions = {
   enable_external_access: "false",
@@ -90,6 +92,7 @@ export class FairBIDatabase {
   private metadataInstance!: DuckDBInstance;
   private metadataConn!: DuckDBConnection;
   private writeQueue: Promise<unknown> = Promise.resolve();
+  private readonly metadataTransactionScope = new AsyncLocalStorage<{ active: boolean }>();
 
   constructor(dbPath?: string) {
     const configured = dbPath ?? process.env.FAIR_BI_DB_PATH ?? "data/fair-bi.duckdb";
@@ -159,6 +162,10 @@ export class FairBIDatabase {
   }
 
   private async enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.metadataTransactionScope.getStore()?.active) {
+      // A queued call from the callback would wait for its own transaction.
+      throw new Error("Use the transaction handle for database operations inside a metadata transaction.");
+    }
     const prev = this.writeQueue;
     let release!: () => void;
     this.writeQueue = new Promise<void>((resolve) => {
@@ -198,29 +205,39 @@ export class FairBIDatabase {
     return (await this.metadataQuery<T>(sql, params))[0] ?? null;
   }
 
-  async metadataTransaction<T>(fn: (tx: MetadataTransaction) => Promise<T>): Promise<T> {
+  async metadataTransaction<T>(fn: (tx: MetadataTransaction) => T | Promise<T>): Promise<T> {
     return this.enqueue(async () => {
-      const tx: MetadataTransaction = {
-        exec: async (sql, params) => {
-          await this.metadataConn.run(sql, params);
-        },
-        query: <R = Record<string, unknown>>(sql: string, params?: DuckDBValue[]) =>
-          this.read<R>(this.metadataConn, sql, params),
-        one: async <R = Record<string, unknown>>(sql: string, params?: DuckDBValue[]) =>
-          (await this.read<R>(this.metadataConn, sql, params))[0] ?? null,
-      };
-      await this.metadataConn.run("BEGIN TRANSACTION");
-      try {
-        const result = await fn(tx);
-        await this.metadataConn.run("COMMIT");
+      const conn = await this.metadataInstance.connect();
+      const scope = { active: true };
+      let pending: Promise<unknown> = Promise.resolve();
+      const execute = <R>(operation: () => Promise<R>): Promise<R> => {
+        if (!scope.active) return Promise.reject(new Error("Metadata transaction has ended."));
+        const result = pending.then(operation);
+        pending = result;
+        // Track failures even if the callback returns before awaiting a statement.
+        void result.catch(() => {});
         return result;
-      } catch (err) {
-        try {
-          await this.metadataConn.run("ROLLBACK");
-        } catch {
-          // Ignore rollback failure when DuckDB has already aborted the transaction.
-        }
-        throw err;
+      };
+      const tx: MetadataTransaction = {
+        exec: (sql, params) => execute(async () => {
+          await conn.run(sql, params);
+        }),
+        query: <R>(sql: string, params?: DuckDBValue[]) => execute(() => this.read<R>(conn, sql, params)),
+        one: <R>(sql: string, params?: DuckDBValue[]) =>
+          execute(async () => (await this.read<R>(conn, sql, params))[0] ?? null),
+      };
+      try {
+        await conn.run("BEGIN TRANSACTION");
+        const result = await this.metadataTransactionScope.run(scope, fn, tx);
+        scope.active = false;
+        await pending;
+        await conn.run("COMMIT");
+        return result;
+      } finally {
+        scope.active = false;
+        await pending.catch(() => {});
+        // Disconnecting rolls back uncommitted work, including after a failed commit.
+        conn.closeSync();
       }
     });
   }
@@ -435,15 +452,10 @@ export class FairBIDatabase {
       );
     `);
 
-    const legacyReports = await conn.runAndReadAll(
-      "SELECT id FROM _bi_reports WHERE instance_id IS NULL OR trim(instance_id) = ''"
+    await conn.run(
+      "UPDATE _bi_reports SET instance_id = uuid()::VARCHAR WHERE instance_id IS NULL OR regexp_full_match(instance_id, ?)",
+      [BLANK_REPORT_INSTANCE_PATTERN]
     );
-    for (const [id] of legacyReports.getRows()) {
-      await conn.run(
-        "UPDATE _bi_reports SET instance_id = ? WHERE id = ? AND (instance_id IS NULL OR trim(instance_id) = '')",
-        [randomUUID(), String(id)]
-      );
-    }
   }
 
   async persistRowsToTable(

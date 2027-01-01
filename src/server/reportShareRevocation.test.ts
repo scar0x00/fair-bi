@@ -4,6 +4,9 @@ import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { MetadataTransaction } from "./db/duckdb";
+import { deleteReport, saveReport } from "./db/reports";
+import { SecurityEngine } from "./engine/security";
 import { createFairBIServer } from "./index";
 import type { EmbedLink, Report, VisualConfig } from "@shared/types";
 
@@ -58,12 +61,14 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
   const apiToken = randomToken();
   const mcpToken = randomToken();
   const embedSecret = randomToken();
+  const viewerToken = randomToken();
   const roleId = "role_eu_share";
   const config = {
     FAIR_BI_API_TOKEN: apiToken,
     FAIR_BI_MCP_TOKEN: mcpToken,
     FAIR_BI_EMBED_SECRET: embedSecret,
     FAIR_BI_DATA_KEY: randomToken(),
+    FAIR_BI_ROLE_TOKENS: JSON.stringify({ [roleId]: viewerToken }),
   };
   const previous = new Map(Object.keys(config).map((key) => [key, process.env[key]]));
 
@@ -153,9 +158,9 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
     const delRes = await del(`/api/reports/${reportA.id}`, apiToken);
     expect(delRes.status).toBe(200);
 
-    // Deleting an already-missing report returns clean 404
-    expect((await del(`/api/reports/${reportA.id}`, apiToken)).status).toBe(404);
-    expect((await del("/api/reports/rpt_never_existed", apiToken)).status).toBe(404);
+    // A repeated delete remains idempotent.
+    expect((await del(`/api/reports/${reportA.id}`, apiToken)).status).toBe(200);
+    expect((await del("/api/reports/rpt_never_existed", apiToken)).status).toBe(200);
 
     // All share links for Report A are immediately rejected across all embed endpoints
     for (const token of [embA1.token, embA2.token]) {
@@ -163,6 +168,9 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
       expect((await post("/api/visuals/query", { visualId: "vis_del_a", embedToken: token })).status).toBe(403);
       expect((await post("/api/slicers/values", { slicerId: "slc_del_a", embedToken: token })).status).toBe(403);
     }
+    const shell = await fetchPath(`/embed/${embA1.token}`);
+    expect(shell.headers.get("cache-control")).toBe("no-store");
+    expect(await shell.text()).not.toContain(reportA.name);
 
     // Metadata state has no active embeds or bookmarks left for Report A
     const dbEmbedsA = await app.db.metadataQuery("SELECT * FROM _bi_embeds WHERE report_id = ?", [reportA.id]);
@@ -273,6 +281,9 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
 
     // Delete again and restore via PUT /api/reports/:id (without replace flag)
     expect((await del(`/api/reports/${report.id}`, apiToken)).status).toBe(200);
+    expect((await put(`/api/reports/${report.id}`, report)).status).toBe(401);
+    expect((await put(`/api/reports/${report.id}`, report, viewerToken)).status).toBe(403);
+    expect(await app.db.metadataOne("SELECT id FROM _bi_reports WHERE id = ?", [report.id])).toBeNull();
     expect((await put(`/api/reports/${report.id}`, { ...report, name: "Restored via PUT" }, apiToken)).status).toBe(200);
     const putRestoredInstance = await app.db.metadataOne<{ instance_id: string }>(
       "SELECT instance_id FROM _bi_reports WHERE id = ?",
@@ -284,6 +295,56 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
     expect((await fetchPath(`/api/embed/${emb.token}`)).status).toBe(404);
 
     expect((await del(`/api/reports/${report.id}`, apiToken)).status).toBe(200);
+  });
+
+  test("share creation, deletion and same-ID restoration serialize against one report lifecycle", async () => {
+    const report = makeReport("rpt_share_race", "Before Delete", "vis_race", "slc_race");
+    await saveReport(app.db, report, true);
+    const security = new SecurityEngine(app.db, embedSecret);
+
+    // Queue all operations before awaiting their results.
+    const retiringShare = security.createEmbed({ name: "Before deletion", reportId: report.id });
+    const deletion = deleteReport(app.db, report.id);
+    const missingReportShare = security.createEmbed({ name: "During deletion", reportId: report.id });
+    const rejected = expect(missingReportShare).rejects.toMatchObject({ status: 404 });
+    const restoration = saveReport(app.db, { ...report, name: "After Restore" }, false);
+    const currentShare = security.createEmbed({ name: "After restoration", reportId: report.id });
+    const [oldEmbed, newEmbed] = await Promise.all([retiringShare, currentShare, deletion, rejected, restoration]);
+
+    expect(await security.verifyEmbedToken(oldEmbed.token)).toBeNull();
+    expect((await security.verifyEmbedToken(newEmbed.token))?.report.name).toBe("After Restore");
+    expect(await app.db.metadataQuery("SELECT id FROM _bi_embeds WHERE report_id = ?", [report.id]))
+      .toEqual([{ id: newEmbed.id }]);
+    await deleteReport(app.db, report.id);
+  });
+
+  test("share lookup and listing require exact, nonempty report instance IDs", async () => {
+    const report = makeReport("rpt_exact_instance", "Instance Binding", "vis_exact", "slc_exact");
+    await saveReport(app.db, report, true);
+    const security = new SecurityEngine(app.db, embedSecret);
+    const embed = await security.createEmbed({ name: "Instance-bound share", reportId: report.id });
+    const { instance_id } = (await app.db.metadataOne<{ instance_id: string }>(
+      "SELECT instance_id FROM _bi_reports WHERE id = ?",
+      [report.id]
+    ))!;
+
+    for (const [bound, current] of [
+      [` ${instance_id}`, instance_id],
+      [null, instance_id],
+      [instance_id, null],
+      ["", ""],
+      [" ", " "],
+      ["\t", "\t"],
+    ]) {
+      await app.db.metadataExec("UPDATE _bi_embeds SET report_instance_id = ? WHERE id = ?", [bound, embed.id]);
+      await app.db.metadataExec("UPDATE _bi_reports SET instance_id = ? WHERE id = ?", [current, report.id]);
+      expect(await security.verifyEmbedToken(embed.token)).toBeNull();
+      expect((await security.listEmbeds()).some((item) => item.id === embed.id)).toBe(false);
+    }
+    expect((await del(`/api/security/embeds/${embed.id}`, viewerToken)).status).toBe(403);
+    expect((await del(`/api/security/embeds/${embed.id}`, apiToken)).status).toBe(200);
+    expect(await app.db.metadataOne("SELECT id FROM _bi_embeds WHERE id = ?", [embed.id])).toBeNull();
+    await deleteReport(app.db, report.id);
   });
 
   test("replacing a report via import or POST rotates instance_id and revokes prior share links", async () => {
@@ -395,36 +456,46 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
     expect(visRes.status).toBe(200);
     expect((await visRes.json()).rows).toEqual([{ region: "EU", revenue: "120" }]);
 
-    // MCP in-place edit (add_or_update_visual) also preserves active share link
-    const mcpRes = await fetchPath(
-      "/mcp",
-      {
-        method: "POST",
-        headers: { accept: "application/json, text/event-stream" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: {
-            name: "add_or_update_visual",
-            arguments: {
-              reportId: report.id,
-              visualId: "vis_live_kpi",
-              title: "EU Revenue",
-              type: "kpi",
-              tableName: "quarters",
-              yField: "revenue",
-              agg: "sum",
+    // Concurrent MCP edits preserve both updates and the existing share.
+    const visualIds = ["vis_live_kpi1", "vis_live_kpi2", "vis_live_kpi3"];
+    const mcpResponses = await Promise.all(visualIds.map((visualId, index) =>
+      fetchPath(
+        "/mcp",
+        {
+          method: "POST",
+          headers: { accept: "application/json, text/event-stream" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: index + 1,
+            method: "tools/call",
+            params: {
+              name: "add_or_update_visual",
+              arguments: {
+                reportId: report.id,
+                visualId,
+                title: "EU Revenue",
+                type: "kpi",
+                tableName: "quarters",
+                yField: "revenue",
+                agg: "sum",
+              },
             },
-          },
-        }),
-      },
-      mcpToken
-    );
-    expect(mcpRes.status).toBe(200);
+          }),
+        },
+        mcpToken
+      )
+    ));
+    for (const response of mcpResponses) {
+      expect(response.status).toBe(200);
+      expect((await response.json()).result.isError).toBeFalsy();
+    }
     const resolvedAfterMcp = await fetchPath(`/api/embed/${emb.token}`);
     expect(resolvedAfterMcp.status).toBe(200);
-    const kpiRes = await post("/api/visuals/query", { visualId: "vis_live_kpi", embedToken: emb.token });
+    const updatedReport = (await resolvedAfterMcp.json()).report as Report;
+    expect(updatedReport.pages[0].visuals.map((visual) => visual.id)).toEqual(
+      expect.arrayContaining(["vis_live", ...visualIds])
+    );
+    const kpiRes = await post("/api/visuals/query", { visualId: visualIds[0], embedToken: emb.token });
     expect(kpiRes.status).toBe(200);
     expect((await kpiRes.json()).rows).toEqual([{ y_0: 120 }]);
 
@@ -504,10 +575,58 @@ describe("Report share link revocation and lifecycle binding (issue #8)", () => 
     expect((await del(`/api/reports/${report.id}`, apiToken)).status).toBe(200);
     expect((await fetchPath(`/api/embed/${emb.token}`)).status).toBe(404);
   });
+
+  test("queued metadata reads and writes run after a rejected transaction", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const insert = "INSERT INTO _bi_settings (key, value_json, updated_at) VALUES (?, 'null', '')";
+    const error = new Error("Failed after a write");
+    const transaction = app.db.metadataTransaction(async (tx) => {
+      await tx.exec(insert, ["rolled_back"]);
+      started.resolve();
+      await release.promise;
+      throw error;
+    });
+    const rejected = expect(transaction).rejects.toBe(error);
+    await started.promise;
+    const write = app.db.metadataExec(insert, ["outside"]);
+    const read = app.db.metadataQuery(
+      "SELECT key FROM _bi_settings WHERE key IN ('rolled_back', 'outside')"
+    );
+    release.resolve();
+    await Promise.all([rejected, write]);
+    expect(await read).toEqual([{ key: "outside" }]);
+  });
+
+  test("nested database calls reject promptly and a transaction handle expires", async () => {
+    const insert = "INSERT INTO _bi_settings (key, value_json, updated_at) VALUES (?, 'null', '')";
+    const getRow = (key: string) => app.db.metadataOne("SELECT key FROM _bi_settings WHERE key = ?", [key]);
+    for (const nested of [
+      () => app.db.metadataTransaction(() => null),
+      () => getRow("nested"),
+      () => app.db.metadataExec(insert, ["nested"]),
+    ]) {
+      await expect(app.db.metadataTransaction(async (tx) => {
+        await tx.exec(insert, ["nested"]);
+        await nested();
+      })).rejects.toThrow("Use the transaction handle");
+      expect(await getRow("nested")).toBeNull();
+    }
+
+    const handle = await app.db.metadataTransaction((tx): MetadataTransaction => tx);
+    await expect(handle.exec(insert, ["expired_handle"])).rejects.toThrow("Metadata transaction has ended");
+    expect(await getRow("expired_handle")).toBeNull();
+
+    await expect(app.db.metadataTransaction((tx) => {
+      void tx.exec(insert, ["batch_failure"]);
+      void tx.exec(insert, ["batch_failure"]);
+    })).rejects.toThrow();
+    expect(await getRow("batch_failure")).toBeNull();
+  });
 });
 
 describe("Legacy metadata schema migration for report instance binding (issue #8)", () => {
-  test("migrates legacy single-file and split metadata databases without instance_id columns cleanly", async () => {
+  test("migrates split metadata without instance columns and purges unbound links", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "fair-bi-issue8-migration-"));
     const dbFile = path.join(dir, "workspace.duckdb");
     const metadataFile = `${dbFile}.metadata.duckdb`;
@@ -604,6 +723,24 @@ describe("Legacy metadata schema migration for report instance binding (issue #8
       expect(freshRes.status).toBe(201);
       const { embed } = (await freshRes.json()) as { embed: EmbedLink };
       expect((await fetch(`${base}/api/embed/${embed.token}`)).status).toBe(200);
+
+      const partialReport = makeReport("rpt_partial_migration", "Partial Migration", "vis_partial", "slc_partial");
+      await saveReport(app.db, partialReport, true);
+      await app.db.metadataExec("UPDATE _bi_reports SET instance_id = '' WHERE id = ?", [partialReport.id]);
+      await app.db.metadataExec(
+        `INSERT INTO _bi_embeds (id, token, name, report_id, report_instance_id, created_at)
+         VALUES (?, ?, 'Blank Binding', ?, '', ?)`,
+        [legacyEmbedId, legacyToken, partialReport.id, now]
+      );
+      app.stop();
+      app = await createFairBIServer({ dbPath: dbFile, port: 0, seed: false, startScheduler: false });
+      const repairedReport = await app.db.metadataOne<{ instance_id: string }>(
+        "SELECT instance_id FROM _bi_reports WHERE id = ?",
+        [partialReport.id]
+      );
+      expect(repairedReport?.instance_id).toBeTruthy();
+      expect(await app.db.metadataQuery("SELECT id FROM _bi_embeds")).toEqual([{ id: embed.id }]);
+      expect((await fetch(`http://127.0.0.1:${app.server.port}/api/embed/${embed.token}`)).status).toBe(200);
     } finally {
       app?.stop();
       if (prevEmbed === undefined) delete process.env.FAIR_BI_EMBED_SECRET;
@@ -616,9 +753,9 @@ describe("Legacy metadata schema migration for report instance binding (issue #8
       else process.env.FAIR_BI_DATA_KEY = prevData;
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, 10_000);
 
-  test("migrates a legacy single-file DuckDB database with _bi_reports lacking instance_id cleanly", async () => {
+  test("migrates legacy single-file reports and purges their unbound links", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "fair-bi-issue8-singlefile-"));
     const dbFile = path.join(dir, "legacy.duckdb");
     const secret = randomToken();
@@ -630,6 +767,11 @@ describe("Legacy metadata schema migration for report instance binding (issue #8
 
     const now = new Date().toISOString();
     const legacyReport = makeReport("rpt_single_legacy", "Single File Legacy", "vis_sf", "slc_sf");
+    const legacyEmbedId = `emb_${randomBytes(16).toString("hex")}`;
+    const legacySignature = createHmac("sha256", secret)
+      .update(`${legacyEmbedId}:${legacyReport.id}:::1`)
+      .digest("base64url");
+    const legacyToken = `fbi_${legacyEmbedId.slice(4)}_${legacySignature}`;
 
     const legacyInst = await DuckDBInstance.create(dbFile);
     const legacyConn = await legacyInst.connect();
@@ -642,10 +784,24 @@ describe("Legacy metadata schema migration for report instance binding (issue #8
         created_at VARCHAR NOT NULL,
         updated_at VARCHAR NOT NULL
       );
+      CREATE TABLE _bi_embeds (
+        id VARCHAR PRIMARY KEY,
+        token VARCHAR NOT NULL UNIQUE,
+        name VARCHAR NOT NULL,
+        report_id VARCHAR NOT NULL,
+        role_id VARCHAR,
+        allow_filters BOOLEAN DEFAULT TRUE,
+        expires_at VARCHAR,
+        created_at VARCHAR NOT NULL
+      );
     `);
     await legacyConn.run(
       "INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
       [legacyReport.id, legacyReport.name, "", JSON.stringify(legacyReport), now, now]
+    );
+    await legacyConn.run(
+      "INSERT INTO _bi_embeds (id, token, name, report_id, created_at) VALUES (?, ?, 'Legacy Share', ?, ?)",
+      [legacyEmbedId, legacyToken, legacyReport.id, now]
     );
     legacyConn.closeSync();
     legacyInst.closeSync();
@@ -666,6 +822,8 @@ describe("Legacy metadata schema migration for report instance binding (issue #8
       );
       expect(migrated?.id).toBe(legacyReport.id);
       expect(migrated?.instance_id).toBeTruthy();
+      expect(await app.db.metadataQuery("SELECT id FROM _bi_embeds")).toEqual([]);
+      expect((await fetch(`${base}/api/embed/${legacyToken}`)).status).toBe(404);
 
       const freshRes = await fetch(`${base}/api/security/embeds`, {
         method: "POST",

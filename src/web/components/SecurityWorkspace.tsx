@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Code, Copy, ExternalLink, Eye, Lock, Plus, Share2, Shield, Trash2 } from "lucide-react";
 import type { DatasetTable, EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
 import { api } from "@web/lib/api";
@@ -38,28 +38,23 @@ export function SecurityWorkspace({
 
   // New Embed form
   const [embName, setEmbName] = useState("");
-  const [embReportId, setEmbReportId] = useState("");
+  const [selectedReportId, setSelectedReportId] = useState("");
   const [embRoleId, setEmbRoleId] = useState("");
   const [embDays, setEmbDays] = useState("30");
+  const embedRequestId = useRef(0);
+  const reportsById = new Map(reports.map((report) => [report.id, report]));
+  const embedReport = reportsById.get(selectedReportId) ?? reports[0];
+  const visibleEmbeds = embeds.filter((embed) => reportsById.has(embed.reportId));
 
   const loadEmbeds = async () => {
+    const requestId = ++embedRequestId.current;
     const res = await api.listEmbeds();
-    setEmbeds(res.embeds);
+    if (requestId === embedRequestId.current) setEmbeds(res.embeds);
   };
 
   useEffect(() => {
     loadEmbeds().catch(() => {});
   }, [reports]);
-
-  useEffect(() => {
-    if (reports.length === 0) {
-      if (embReportId) setEmbReportId("");
-      return;
-    }
-    if (!reports.some((r) => r.id === embReportId)) {
-      setEmbReportId(reports[0].id);
-    }
-  }, [reports, embReportId]);
 
   const handleCreateRole = async () => {
     if (creatingRole || !roleName.trim()) return;
@@ -86,13 +81,12 @@ export function SecurityWorkspace({
   };
 
   const handleCreateEmbed = async () => {
-    if (creatingEmbed || !embReportId) return;
+    if (creatingEmbed || !embedReport) return;
     setCreatingEmbed(true);
-    const rpt = reports.find((r) => r.id === embReportId);
     try {
       await api.createEmbed({
-        name: embName.trim() || `${rpt?.name ?? "Report"} Embed`,
-        reportId: embReportId,
+        name: embName.trim() || `${embedReport.name} Embed`,
+        reportId: embedReport.id,
         roleId: embRoleId || null,
         allowFilters: true,
         expiresInDays: Number(embDays) > 0 ? Number(embDays) : null,
@@ -125,6 +119,7 @@ export function SecurityWorkspace({
   const handleDeleteEmbed = async (id: string) => {
     try {
       await api.deleteEmbed(id);
+      setEmbeds((current) => current.filter((embed) => embed.id !== id));
       // The embed was revoked; a list refresh failure should not imply revocation failed.
       await loadEmbeds().catch(() => {});
       onNotify("Revoked embed link");
@@ -307,7 +302,7 @@ export function SecurityWorkspace({
             </div>
           </div>
           <span className="rounded-full bg-[#F1F3EE] px-2.5 py-1 text-[11px] font-semibold text-[#515D54] tabular-nums">
-            {embeds.length} links
+            {visibleEmbeds.length} links
           </span>
         </div>
 
@@ -321,10 +316,12 @@ export function SecurityWorkspace({
           />
           <div className="grid grid-cols-2 gap-2">
             <select
-              value={embReportId}
-              onChange={(e) => setEmbReportId(e.target.value)}
+              value={embedReport?.id ?? ""}
+              disabled={!embedReport}
+              onChange={(e) => setSelectedReportId(e.target.value)}
               className="rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
             >
+              {!embedReport && <option value="">No reports available</option>}
               {reports.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name}
@@ -357,7 +354,7 @@ export function SecurityWorkspace({
             </select>
             <button
               type="button"
-              disabled={creatingEmbed || !embReportId}
+              disabled={creatingEmbed || !embedReport}
               onClick={handleCreateEmbed}
               className="inline-flex items-center gap-1 rounded-full bg-[#9FE870] px-4 py-1.5 font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
             >
@@ -367,16 +364,16 @@ export function SecurityWorkspace({
         </div>
 
         <div className="divide-y divide-[#F1F3EE] p-4">
-          {embeds.length === 0 ? (
+          {visibleEmbeds.length === 0 ? (
             <div className="rounded-xl bg-[#F6F7F5] p-5 text-center text-[12px] text-[#69756C]">
-              Create a signed embed link above to share a clean, RLS-enforced report via URL or iframe.
+              {embedReport ? "Create a signed embed link to share a report via URL or iframe." : "Create a report to enable signed sharing."}
             </div>
           ) : (
-            embeds.map((emb) => {
+            visibleEmbeds.map((emb) => {
               if (!/^[a-zA-Z0-9_-]+$/.test(emb.token)) return null;
               const url = `${window.location.origin}/embed/${emb.token}`;
               const iframe = `<iframe src="${url}" width="100%" height="760" frameborder="0" style="border-radius:16px"></iframe>`;
-              const rptName = reports.find((r) => r.id === emb.reportId)?.name ?? emb.reportId;
+              const rptName = reportsById.get(emb.reportId)?.name;
               const roleNameLabel = roles.find((r) => r.id === emb.roleId)?.name;
 
               return (

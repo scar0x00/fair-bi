@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { FairBIDatabase, escapeSqlLiteral, type MetadataTransaction } from "../db/duckdb";
+import { BLANK_REPORT_INSTANCE_PATTERN, FairBIDatabase, escapeSqlLiteral } from "../db/duckdb";
 import { HttpError } from "../httpError";
 import { parseInput, permission, roleRules } from "../schemas";
 import type { EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
@@ -28,25 +28,13 @@ export class SecurityEngine {
     await this.db.metadataExec(`
       DELETE FROM _bi_embeds
       WHERE NOT regexp_full_match(token, 'fbi_[0-9a-f]{32}_[A-Za-z0-9_-]{43}')
-         OR report_instance_id IS NULL
-         OR trim(report_instance_id) = ''
          OR NOT EXISTS (
            SELECT 1 FROM _bi_reports r
            WHERE r.id = _bi_embeds.report_id
-             AND r.instance_id IS NOT NULL
-             AND trim(r.instance_id) <> ''
              AND r.instance_id = _bi_embeds.report_instance_id
+             AND NOT regexp_full_match(r.instance_id, ?)
          )
-    `);
-  }
-
-  async revokeEmbedsForReport(reportId: string, tx?: MetadataTransaction): Promise<void> {
-    const sql = "DELETE FROM _bi_embeds WHERE report_id = ?";
-    if (tx) {
-      await tx.exec(sql, [reportId]);
-    } else {
-      await this.db.metadataExec(sql, [reportId]);
-    }
+    `, [BLANK_REPORT_INSTANCE_PATTERN]);
   }
 
   async listRoles(): Promise<RlsRole[]> {
@@ -139,11 +127,10 @@ export class SecurityEngine {
       FROM _bi_embeds e
       INNER JOIN _bi_reports r
         ON r.id = e.report_id
-       AND r.instance_id IS NOT NULL
-       AND trim(r.instance_id) <> ''
        AND e.report_instance_id = r.instance_id
+       AND NOT regexp_full_match(r.instance_id, ?)
       ORDER BY e.created_at DESC
-    `);
+    `, [BLANK_REPORT_INSTANCE_PATTERN]);
 
     return rows.map((r) => ({
       id: r.id,
@@ -165,13 +152,13 @@ export class SecurityEngine {
     expiresInDays?: number | null;
   }): Promise<EmbedLink> {
     return this.db.metadataTransaction(async (tx) => {
-      const report = await tx.one<{ id: string; instance_id: string | null }>(
-        "SELECT id, instance_id FROM _bi_reports WHERE id = ?",
+      const report = await tx.one<{ instance_id: string | null }>(
+        "SELECT instance_id FROM _bi_reports WHERE id = ?",
         [input.reportId]
       );
       if (!report) throw new HttpError(404, "Report not found.");
-      const reportInstanceId = report.instance_id?.trim();
-      if (!reportInstanceId) throw new HttpError(500, "Report instance version is unavailable.");
+      const reportInstanceId = report.instance_id;
+      if (!reportInstanceId?.trim()) throw new HttpError(500, "Report instance version is unavailable.");
       if (input.roleId) {
         const role = await tx.one<{ id: string }>("SELECT id FROM _bi_rls_roles WHERE id = ?", [input.roleId]);
         if (!role) throw new HttpError(400, "Role not found.");
@@ -240,9 +227,8 @@ export class SecurityEngine {
     );
 
     if (!row) return null;
-    const boundInstanceId = row.report_instance_id?.trim();
-    const currentInstanceId = row.current_report_instance_id?.trim();
-    if (!boundInstanceId || !currentInstanceId || boundInstanceId !== currentInstanceId) {
+    const boundInstanceId = row.report_instance_id;
+    if (!boundInstanceId?.trim() || boundInstanceId !== row.current_report_instance_id) {
       return null;
     }
     if (row.expires_at && !(Date.parse(row.expires_at) > Date.now())) {
@@ -260,7 +246,7 @@ export class SecurityEngine {
       createdAt: row.created_at,
     };
 
-    const expected = this.signPayload(embed, currentInstanceId).toString("base64url");
+    const expected = this.signPayload(embed, boundInstanceId).toString("base64url");
     const providedBuf = Buffer.from(match[2]);
     const expectedBuf = Buffer.from(expected);
     if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {

@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { MAX_DATA_ROWS, FairBIDatabase, escapeSqlLiteral, quoteIdent, sanitizeIdentifier } from "./db/duckdb";
+import { deleteReport, saveReport } from "./db/reports";
 import { BunQueryEngine } from "./engine/bunQueryEngine";
 import { VisualQueryEngine } from "./engine/visualQueryEngine";
 import { AutomationEngine } from "./engine/automation";
@@ -951,7 +952,6 @@ export async function createFairBIServer(options?: {
         const body = parseInput(schemas.createReport, await requestJson(req));
         const now = new Date().toISOString();
         const id = body.id || `rpt_${crypto.randomUUID().slice(0, 8)}`;
-        const instanceId = crypto.randomUUID();
         const report: Report = {
           id,
           name: body.name || "Untitled Report",
@@ -969,24 +969,7 @@ export async function createFairBIServer(options?: {
             },
           ],
         };
-        await db.metadataTransaction(async (tx) => {
-          const existing = await tx.one<{ id: string }>("SELECT id FROM _bi_reports WHERE id = ?", [report.id]);
-          await security.revokeEmbedsForReport(report.id, tx);
-          if (existing) {
-            await tx.exec(
-              `UPDATE _bi_reports
-               SET name = ?, description = ?, definition_json = ?, created_at = ?, updated_at = ?, instance_id = ?
-               WHERE id = ?`,
-              [report.name, report.description, JSON.stringify(report), now, now, instanceId, report.id]
-            );
-          } else {
-            await tx.exec(
-              `INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at, instance_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-              [report.id, report.name, report.description, JSON.stringify(report), now, now, instanceId]
-            );
-          }
-        });
+        await saveReport(db, report, true);
         return json({ report }, 201);
       }
 
@@ -995,52 +978,12 @@ export async function createFairBIServer(options?: {
         const id = reportIdMatch[1];
         const { replace: replaceBody, ...report } = parseInput(schemas.updateReport, await requestJson(req));
         const replace = replaceBody === true || url.searchParams.get("replace") === "true";
-        const now = new Date().toISOString();
-        const updated = await db.metadataTransaction(async (tx) => {
-          const existing = await tx.one<{ created_at: string; instance_id: string | null }>(
-            "SELECT created_at, instance_id FROM _bi_reports WHERE id = ?",
-            [id]
-          );
-          const existingInstanceId = existing?.instance_id?.trim() || null;
-          const rotateInstance = replace || !existing || !existingInstanceId;
-          const instanceId = rotateInstance ? crypto.randomUUID() : existingInstanceId;
-          const createdAt = rotateInstance
-            ? (report.createdAt ?? now)
-            : (report.createdAt ?? existing.created_at ?? now);
-          const nextReport: Report = { ...report, id, createdAt, updatedAt: now };
-          if (rotateInstance) {
-            await security.revokeEmbedsForReport(id, tx);
-          }
-          if (existing) {
-            await tx.exec(
-              `UPDATE _bi_reports
-               SET name = ?, description = ?, definition_json = ?, created_at = ?, updated_at = ?, instance_id = ?
-               WHERE id = ?`,
-              [nextReport.name, nextReport.description ?? "", JSON.stringify(nextReport), nextReport.createdAt, now, instanceId, id]
-            );
-          } else {
-            await tx.exec(
-              `INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at, instance_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-              [id, nextReport.name, nextReport.description ?? "", JSON.stringify(nextReport), nextReport.createdAt, now, instanceId]
-            );
-          }
-          return nextReport;
-        });
+        const updated = await saveReport(db, { ...report, id, updatedAt: new Date().toISOString() }, replace);
         return json({ report: updated });
       }
 
       if (reportIdMatch && req.method === "DELETE") {
-        const id = reportIdMatch[1];
-        const deleted = await db.metadataTransaction(async (tx) => {
-          const existing = await tx.one<{ id: string }>("SELECT id FROM _bi_reports WHERE id = ?", [id]);
-          if (!existing) return false;
-          await security.revokeEmbedsForReport(id, tx);
-          await tx.exec("DELETE FROM _bi_bookmarks WHERE report_id = ?", [id]);
-          await tx.exec("DELETE FROM _bi_reports WHERE id = ?", [id]);
-          return true;
-        });
-        if (!deleted) throw new HttpError(404, "Report not found.");
+        await deleteReport(db, reportIdMatch[1]);
         return json({ ok: true });
       }
 

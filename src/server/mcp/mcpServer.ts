@@ -794,9 +794,10 @@ export function createFairBIMcpServer(
       w: z.number().int().min(2).max(12).default(6),
       h: z.number().int().min(2).max(8).default(4),
     },
-    wrapTool("add_or_update_visual", async (input) => {
-      const row = await db.metadataOne<{ definition_json: string }>(
-        `SELECT definition_json FROM _bi_reports WHERE id = ${escapeSqlLiteral(input.reportId)}`
+    wrapTool("add_or_update_visual", (input) => db.metadataTransaction(async (tx) => {
+      const row = await tx.one<{ definition_json: string }>(
+        "SELECT definition_json FROM _bi_reports WHERE id = ?",
+        [input.reportId]
       );
       if (!row) throw new Error(`Report not found: ${input.reportId}`);
       const report = JSON.parse(row.definition_json) as Report;
@@ -836,18 +837,16 @@ export function createFairBIMcpServer(
 
       const now = new Date().toISOString();
       report.updatedAt = now;
-      await db.metadataExec(`
-        UPDATE _bi_reports
-        SET definition_json = ${escapeSqlLiteral(JSON.stringify(report))},
-            updated_at = ${escapeSqlLiteral(now)}
-        WHERE id = ${escapeSqlLiteral(report.id)}
-      `);
+      await tx.exec(
+        "UPDATE _bi_reports SET definition_json = ?, updated_at = ? WHERE id = ?",
+        [JSON.stringify(report), now, input.reportId]
+      );
 
       return {
         data: { reportId: report.id, pageId: targetPage.id, visual },
         summary: `Upserted ${visual.type} visual "${visual.title}" on ${report.name}`,
       };
-    })
+    }))
   );
 
   // --- 17. query_visual_data ---
