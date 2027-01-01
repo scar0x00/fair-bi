@@ -82,12 +82,11 @@ export function SecurityWorkspace({
       current && (!current.roleId || roles.some((role) => role.id === current.roleId)) ? current : null
     );
     setEmbRoleId((current) => current && roles.some((role) => role.id === current) ? current : "");
-    setRoleForm((current) =>
-      current.editingRoleId && !roles.some((role) => role.id === current.editingRoleId)
-        ? cancelRoleEdit(datasets)
-        : current
-    );
-  }, [roles, datasets]);
+    if (roleForm.editingRoleId && !roles.some((role) => role.id === roleForm.editingRoleId)) {
+      setRoleForm(cancelRoleEdit(datasets));
+      setRoleFormError(null);
+    }
+  }, [roles, datasets, roleForm.editingRoleId]);
 
   useEffect(() => {
     if (datasetsReady.current || datasets.length === 0) return;
@@ -286,6 +285,8 @@ export function SecurityWorkspace({
             )}
             {roleForm.rules.map((rule, index) => {
               const tableColumns = datasets.find((dataset) => dataset.name === rule.tableName)?.columns ?? [];
+              const hasTableOption = Boolean(rule.tableName) && datasets.some((dataset) => dataset.name === rule.tableName);
+              const hasColumnOption = Boolean(rule.column) && tableColumns.some((column) => column.name === rule.column);
               const hasValues = parseRuleValues(rule.valuesText).length > 0;
               return (
                 <div key={index} className="rounded-xl border border-[#E4E8E0] bg-white p-2.5">
@@ -315,7 +316,10 @@ export function SecurityWorkspace({
                       aria-label={`Rule ${index + 1} table`}
                       className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
                     >
-                      {datasets.length === 0 && <option value="">No tables available</option>}
+                      {datasets.length === 0 && !rule.tableName && <option value="">No tables available</option>}
+                      {!hasTableOption && rule.tableName && (
+                        <option value={rule.tableName}>{rule.tableName} (missing table)</option>
+                      )}
                       {datasets.map((dataset) => (
                         <option key={dataset.name} value={dataset.name}>
                           {dataset.name}
@@ -331,7 +335,10 @@ export function SecurityWorkspace({
                       aria-label={`Rule ${index + 1} column`}
                       className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5 font-mono-code"
                     >
-                      {tableColumns.length === 0 && <option value="">{rule.column || "No columns"}</option>}
+                      {tableColumns.length === 0 && !rule.column && <option value="">No columns</option>}
+                      {!hasColumnOption && rule.column && (
+                        <option value={rule.column}>{rule.column} (missing column)</option>
+                      )}
                       {tableColumns.map((column) => (
                         <option key={column.name} value={column.name}>
                           {column.name}
@@ -391,7 +398,7 @@ export function SecurityWorkspace({
               <Plus className="h-3.5 w-3.5" /> Add Rule
             </button>
             <span className="text-[10px] text-[#69756C]">
-              Rules are conjunctive. A table without its own rule requires an active one-hop relationship to a ruled table.
+              Rules are conjunctive within each connected table group. Unruled tables require an active relationship to a ruled table.
             </span>
           </div>
 
@@ -454,7 +461,7 @@ export function SecurityWorkspace({
                       r.rules.map((rule, idx) => (
                         <span
                           key={idx}
-                          className="rounded-md bg-[#F6F7F5] px-2 py-0.5 font-mono-code text-[10px] text-[#163300]"
+                          className="max-w-full break-all rounded-md bg-[#F6F7F5] px-2 py-0.5 font-mono-code text-[10px] text-[#163300]"
                         >
                           {rule.tableName}.{rule.column} {rule.operator.toUpperCase()} [{rule.values.join(", ")}]
                         </span>

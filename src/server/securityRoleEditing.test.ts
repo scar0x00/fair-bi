@@ -11,13 +11,18 @@ describe("RLS role editing and embed filter persistence (issue #24)", () => {
   const apiToken = randomToken();
   const mcpToken = randomToken();
   const viewerToken = randomToken();
+  const roleAdminToken = randomToken();
   const roleLive = "role_live_edit";
+  const roleAdminPerm = "role_admin_perm";
   const config = {
     FAIR_BI_API_TOKEN: apiToken,
     FAIR_BI_MCP_TOKEN: mcpToken,
     FAIR_BI_EMBED_SECRET: randomToken(),
     FAIR_BI_DATA_KEY: randomToken(),
-    FAIR_BI_ROLE_TOKENS: JSON.stringify({ [roleLive]: viewerToken }),
+    FAIR_BI_ROLE_TOKENS: JSON.stringify({
+      [roleLive]: viewerToken,
+      [roleAdminPerm]: roleAdminToken,
+    }),
   };
   const previous = new Map(Object.keys(config).map((key) => [key, process.env[key]]));
   const now = new Date().toISOString();
@@ -118,6 +123,10 @@ describe("RLS role editing and embed filter persistence (issue #24)", () => {
       "INSERT INTO _bi_rls_roles (id, name, description, permission, rules_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       [roleLive, "Live role", "initial", "viewer", JSON.stringify(liveRules), now]
     );
+    await app.db.metadataExec(
+      "INSERT INTO _bi_rls_roles (id, name, description, permission, rules_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      [roleAdminPerm, "Scoped admin role", "non-workspace admin", "admin", JSON.stringify(liveRules), now]
+    );
     const created = await post("/api/reports", report, apiToken);
     expect(created.status).toBe(201);
   });
@@ -165,9 +174,19 @@ describe("RLS role editing and embed filter persistence (issue #24)", () => {
     // Validation and authorization on create/update.
     expect((await post("/api/security/roles", { name: "Bad", rules: [{ tableName: "quarters", column: "region", operator: "gt", values: ["x"] }] }, apiToken)).status).toBe(400);
     expect((await put(`/api/security/roles/${role.id}`, { name: "  ", rules: [] }, apiToken)).status).toBe(400);
+    expect((await put(`/api/security/roles/${role.id}`, { name: "Internal table", rules: [{ tableName: "_bi_rls_roles", column: "id", operator: "eq", values: ["x"] }] }, apiToken)).status).toBe(400);
+    expect((await put(`/api/security/roles/${role.id}`, { name: "Too many rules", rules: Array.from({ length: 33 }, () => ({ tableName: "quarters", column: "region", operator: "eq", values: ["EU"] })) }, apiToken)).status).toBe(400);
+    expect((await put(`/api/security/roles/${role.id}`, { name: "Too many values", rules: [{ tableName: "quarters", column: "region", operator: "in", values: Array.from({ length: 201 }, (_, i) => `v${i}`) }] }, apiToken)).status).toBe(400);
     expect((await put("/api/security/roles/role_missing", { name: "Missing", rules: [] }, apiToken)).status).toBe(404);
     expect((await put(`/api/security/roles/${role.id}`, { name: "Nope", rules: [] })).status).toBe(401);
     expect((await put(`/api/security/roles/${role.id}`, { name: "Nope", rules: [] }, viewerToken)).status).toBe(403);
+    // Even a role-scoped token whose permission is "admin" cannot mutate roles (workspace-admin only).
+    expect((await put(`/api/security/roles/${role.id}`, { name: "Nope", rules: [] }, roleAdminToken)).status).toBe(403);
+    expect((await post("/api/security/roles", { name: "Nope", rules: [] }, roleAdminToken)).status).toBe(403);
+
+    // An embed token cannot authenticate to PUT /api/security/roles/:id.
+    const embedForAuth = (await (await post("/api/security/embeds", { name: "Auth check", reportId, roleId: roleLive }, apiToken)).json()).embed;
+    expect((await put(`/api/security/roles/${role.id}`, { name: "Nope", rules: [] }, embedForAuth.token)).status).toBe(401);
   });
 
   test("edits an existing role and applies multi-table rules live to roles and embeds", async () => {
@@ -235,6 +254,51 @@ describe("RLS role editing and embed filter persistence (issue #24)", () => {
     const quartersRows = await post("/api/visuals/query", { visualId: quartersVisual.id, embedToken: roleEmbed.token });
     expect(quartersRows.status).toBe(200);
     expect((await quartersRows.json()).rows).toEqual([{ region: "EU", revenue: "12" }]);
+
+    // Empty values array (including neq) fails closed (0 rows) immediately for role token and embed.
+    for (const operator of ["eq", "neq"] as const) {
+      const emptyVals = await put(
+        `/api/security/roles/${roleLive}`,
+        {
+          name: "Live role renamed",
+          description: "Empty values fail closed",
+          permission: "viewer",
+          rules: [{ tableName: "quarters", column: "region", operator, values: [] }],
+        },
+        apiToken
+      );
+      expect(emptyVals.status).toBe(200);
+      expect((await (await post("/api/visuals/query", { visual: quartersVisual }, viewerToken)).json()).rows).toEqual([]);
+      expect((await (await post("/api/visuals/query", { visualId: quartersVisual.id, embedToken: roleEmbed.token })).json()).rows).toEqual([]);
+    }
+
+    // Empty rules array fails closed with 403 immediately for role token and embed.
+    const emptyRules = await put(
+      `/api/security/roles/${roleLive}`,
+      {
+        name: "Live role renamed",
+        description: "No rules fail closed",
+        permission: "viewer",
+        rules: [],
+      },
+      apiToken
+    );
+    expect(emptyRules.status).toBe(200);
+    expect((await post("/api/visuals/query", { visual: quartersVisual }, viewerToken)).status).toBe(403);
+    expect((await post("/api/visuals/query", { visualId: quartersVisual.id, embedToken: roleEmbed.token })).status).toBe(403);
+
+    // Restore initial rule for subsequent tests in this suite.
+    const restored = await put(
+      `/api/security/roles/${roleLive}`,
+      {
+        name: "Live role",
+        description: "initial",
+        permission: "viewer",
+        rules: liveRules,
+      },
+      apiToken
+    );
+    expect(restored.status).toBe(200);
   });
 
   test("persists allowFilters for locked and interactive embeds in listEmbeds", async () => {

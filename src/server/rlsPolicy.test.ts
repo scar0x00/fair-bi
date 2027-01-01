@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { createFairBIServer } from "./index";
-import { buildPolicyGraph, compileRulePredicate, isPolicyIdentifier, resolveDirectRelationship } from "./engine/rowPolicy";
+import {
+  buildPolicyGraph,
+  compileRulePredicate,
+  composeRowPolicyClause,
+  isPolicyIdentifier,
+  resolveDirectRelationship,
+} from "./engine/rowPolicy";
 import type { Report, RlsRule, VisualConfig } from "@shared/types";
 
 const randomToken = () => randomBytes(32).toString("hex");
@@ -775,6 +781,112 @@ describe("Conjunctive RLS across semantic relationships", () => {
     // Invalid slicer column returns 403 under RLS / 400 for admin instead of 500
     expect((await post("/api/slicers/values", { tableName: "catalog_items", column: "no_such_col" }, relViewerToken)).status).toBe(403);
     expect((await post("/api/slicers/values", { tableName: "catalog_items", column: "no_such_col" }, apiToken)).status).toBe(400);
+  });
+
+  test("scopes multi-component rules per component while failing closed on unruled components, local cycles/invalid edges, and malformed disconnected rules", async () => {
+    // Give roleRel rules covering TWO disconnected components:
+    // Component 1: catalog_items - item_grants (conjunctive rules on item_grants)
+    // Component 2: accounts - account_assignments - teams (chained conjunctive rules)
+    // Component 3: unlinked_table (NO rule — must fail closed!)
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([...relRules, ...chainRules]),
+      roleRel,
+    ]);
+
+    const emb = (await (await post("/api/security/embeds", { name: "Multi Comp", reportId: report.id, roleId: roleRel }, apiToken)).json()).embed;
+
+    // Component 1 enforces full item_grants conjunction (only I2).
+    const comp1Res = await post("/api/visuals/query", { visual: itemsTableVisual }, relViewerToken);
+    expect(comp1Res.status).toBe(200);
+    expect((await comp1Res.json()).rows).toEqual([{ item_id: "I2", name: "Authorized Combo", amount: "25" }]);
+
+    // Component 2 enforces full chained conjunction across account_assignments + teams (only A2).
+    const comp2Res = await post("/api/visuals/query", { visual: accountsTableVisual }, relViewerToken);
+    expect(comp2Res.status).toBe(200);
+    expect((await comp2Res.json()).rows).toEqual([{ account_id: "A2", label: "Valid Account", value: "40" }]);
+
+    // Component 3 (unruled disconnected table) MUST fail closed with 403 across visual, slicer, and MCP.
+    expect((await post("/api/visuals/query", { visual: { ...itemsTableVisual, tableName: "unlinked_table" } }, relViewerToken)).status).toBe(403);
+    expect((await post("/api/slicers/values", { tableName: "unlinked_table", column: "id" }, relViewerToken)).status).toBe(403);
+    const mcpUnlinked = await (await mcpCall("query_visual_data", {
+      tableName: "unlinked_table",
+      type: "kpi",
+      yField: "value",
+      agg: "sum",
+    }, relViewerToken)).json();
+    expect(mcpUnlinked.result.isError).toBe(true);
+
+    // Invalid edge inside Component 1 fails closed on Component 1 (even with a direct rule on catalog_items),
+    // while Component 2 remains scoped and unaffected.
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([
+        { tableName: "catalog_items", column: "item_id", operator: "eq", values: ["I2"] },
+        ...chainRules,
+      ]),
+      roleRel,
+    ]);
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_comp1_invalid', 'catalog_items', 'item_id', 'item_grants', 'item_id', 'many-to-many', TRUE)"
+    );
+    expect((await post("/api/visuals/query", { visual: itemsTableVisual }, relViewerToken)).status).toBe(403);
+    expect((await post("/api/visuals/query", { visualId: itemsTableVisual.id, embedToken: emb.token })).status).toBe(403);
+    const comp2StillValid = await post("/api/visuals/query", { visual: accountsTableVisual }, relViewerToken);
+    expect(comp2StillValid.status).toBe(200);
+    expect((await comp2StillValid.json()).rows).toEqual([{ account_id: "A2", label: "Valid Account", value: "40" }]);
+
+    // Cycle in Component 2 fails closed on Component 2 while Component 1 (once clean) stays scoped.
+    await resetRelationships();
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_comp2_cycle', 'teams', 'team_id', 'accounts', 'account_id', 'many-to-one', TRUE)"
+    );
+    expect((await post("/api/visuals/query", { visual: accountsTableVisual }, relViewerToken)).status).toBe(403);
+    expect((await post("/api/visuals/query", { visualId: accountsTableVisual.id, embedToken: emb.token })).status).toBe(403);
+    const comp1Clean = await post("/api/visuals/query", { visual: itemsTableVisual }, relViewerToken);
+    expect(comp1Clean.status).toBe(200);
+    expect((await comp1Clean.json()).rows).toEqual([{ item_id: "I2", name: "Authorized Combo", amount: "25" }]);
+
+    // Cross-filter referencing a disconnected ruled table over an invalid edge fails closed with 403.
+    await resetRelationships();
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_bad_cross_comp', 'catalog_items', 'item_id', 'accounts', 'account_id', 'many-to-many', TRUE)"
+    );
+    expect((await post(
+      "/api/visuals/query",
+      {
+        visual: itemsTableVisual,
+        filters: [{ tableName: "accounts", column: "account_id", values: ["A2"] }],
+      },
+      relViewerToken
+    )).status).toBe(403);
+
+    // Structurally malformed rules on a disconnected table must NEVER be silently skipped by per-component scoping.
+    await resetRelationships();
+    const emptyGraph = buildPolicyGraph([]);
+    const validCatalogRule: RlsRule = { tableName: "catalog_items", column: "item_id", operator: "eq", values: ["I2"] };
+    await expect(
+      composeRowPolicyClause(app.db, "catalog_items", emptyGraph, [
+        validCatalogRule,
+        { tableName: "accounts", column: "account_id", operator: "like" as "eq", values: ["A2"] },
+      ])
+    ).rejects.toThrow("Invalid row policy.");
+    await expect(
+      composeRowPolicyClause(app.db, "catalog_items", emptyGraph, [
+        validCatalogRule,
+        { tableName: "accounts", column: "account_id", operator: "eq", values: [Number.NaN] },
+      ])
+    ).rejects.toThrow("Invalid row policy.");
+    await expect(
+      composeRowPolicyClause(app.db, "catalog_items", emptyGraph, [
+        validCatalogRule,
+        { tableName: "accounts", column: "account_id", operator: "eq", values: [null as unknown as string] },
+      ])
+    ).rejects.toThrow("Invalid row policy.");
+    await expect(
+      composeRowPolicyClause(app.db, "catalog_items", emptyGraph, [
+        validCatalogRule,
+        { tableName: "accounts", column: "account_id", operator: "eq", values: "A2" as unknown as string[] },
+      ])
+    ).rejects.toThrow("Invalid row policy.");
   });
 });
 

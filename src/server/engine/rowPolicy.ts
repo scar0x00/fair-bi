@@ -145,7 +145,7 @@ function parseBooleanLiteral(value: unknown): "TRUE" | "FALSE" | null {
   return null;
 }
 
-export function compileRulePredicate(rule: RlsRule, qualifiedTable?: string, columnType?: string): string {
+function assertValidRuleShape(rule: RlsRule): void {
   if (!rule || typeof rule !== "object") {
     throw new HttpError(403, INVALID_POLICY_ERROR);
   }
@@ -158,13 +158,16 @@ export function compileRulePredicate(rule: RlsRule, qualifiedTable?: string, col
   if (!Array.isArray(rule.values)) {
     throw new HttpError(403, INVALID_POLICY_ERROR);
   }
-  if (rule.values.length === 0) return "1 = 0";
-
   for (const value of rule.values) {
     if (typeof value === "string") continue;
     if (typeof value === "number" && Number.isFinite(value)) continue;
     throw new HttpError(403, INVALID_POLICY_ERROR);
   }
+}
+
+export function compileRulePredicate(rule: RlsRule, qualifiedTable?: string, columnType?: string): string {
+  assertValidRuleShape(rule);
+  if (rule.values.length === 0) return "1 = 0";
 
   const colExpr = qualifiedTable
     ? `${quoteIdent(qualifiedTable)}.${quoteIdent(rule.column)}`
@@ -280,7 +283,9 @@ export async function getValidatedTableColumns(
 
 /**
  * Composes a single conjunctive SQL predicate for `targetTable` enforcing EVERY
- * rule in `rlsRules`.
+ * rule in `rlsRules` that lies within `targetTable`'s semantic relationship
+ * component, while still structurally validating every rule in `rlsRules` and
+ * failing closed when no rule covers `targetTable`'s component.
  *
  * Rules targeting the same table (direct or related) are always combined into
  * one predicate on that table's authorized rows before propagating across a
@@ -306,9 +311,7 @@ export async function composeRowPolicyClause(
   const targetKey = canonicalTableName(targetTable);
   const rulesByTable = new Map<string, RlsRule[]>();
   for (const rule of rlsRules) {
-    if (!rule || typeof rule !== "object" || !isPolicyIdentifier(rule.tableName) || !isPolicyIdentifier(rule.column)) {
-      throw new HttpError(403, INVALID_POLICY_ERROR);
-    }
+    assertValidRuleShape(rule);
     const tableKey = canonicalTableName(rule.tableName);
     let list = rulesByTable.get(tableKey);
     if (!list) {
