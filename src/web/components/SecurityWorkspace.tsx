@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Code, Copy, ExternalLink, Eye, Lock, Plus, Share2, Shield, Trash2 } from "lucide-react";
-import type { DatasetTable, EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
+import { Code, Copy, ExternalLink, Eye, Lock, Plus, Share2, Shield, Trash2 } from "lucide-react";
+import type { CreatedEmbedLink, DatasetTable, EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
 import { api } from "@web/lib/api";
 import { errorMessage } from "@web/lib/errors";
 
@@ -24,7 +24,7 @@ export function SecurityWorkspace({
   onNotify,
 }: SecurityWorkspaceProps) {
   const [embeds, setEmbeds] = useState<EmbedLink[]>([]);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [createdEmbed, setCreatedEmbed] = useState<CreatedEmbedLink | null>(null);
   const [creatingRole, setCreatingRole] = useState(false);
   const [creatingEmbed, setCreatingEmbed] = useState(false);
 
@@ -45,6 +45,9 @@ export function SecurityWorkspace({
   const reportsById = new Map(reports.map((report) => [report.id, report]));
   const embedReport = reportsById.get(selectedReportId) ?? reports[0];
   const visibleEmbeds = embeds.filter((embed) => reportsById.has(embed.reportId));
+  const createdEmbedUrl = createdEmbed
+    ? `${window.location.origin}/embed/${encodeURIComponent(createdEmbed.token)}`
+    : "";
 
   const loadEmbeds = async () => {
     const requestId = ++embedRequestId.current;
@@ -53,6 +56,7 @@ export function SecurityWorkspace({
   };
 
   useEffect(() => {
+    setCreatedEmbed((current) => current && reports.some((report) => report.id === current.reportId) ? current : null);
     loadEmbeds().catch(() => {});
   }, [reports]);
 
@@ -84,13 +88,14 @@ export function SecurityWorkspace({
     if (creatingEmbed || !embedReport) return;
     setCreatingEmbed(true);
     try {
-      await api.createEmbed({
+      const { embed } = await api.createEmbed({
         name: embName.trim() || `${embedReport.name} Embed`,
         reportId: embedReport.id,
         roleId: embRoleId || null,
         allowFilters: true,
         expiresInDays: Number(embDays) > 0 ? Number(embDays) : null,
       });
+      setCreatedEmbed(embed);
       setEmbName("");
       try {
         await loadEmbeds();
@@ -119,6 +124,7 @@ export function SecurityWorkspace({
   const handleDeleteEmbed = async (id: string) => {
     try {
       await api.deleteEmbed(id);
+      setCreatedEmbed((current) => current?.id === id ? null : current);
       setEmbeds((current) => current.filter((embed) => embed.id !== id));
       // The embed was revoked; a list refresh failure should not imply revocation failed.
       await loadEmbeds().catch(() => {});
@@ -128,11 +134,13 @@ export function SecurityWorkspace({
     }
   };
 
-  const copyText = (key: string, text: string) => {
-    navigator.clipboard.writeText(text).catch(() => {});
-    setCopiedId(key);
-    setTimeout(() => setCopiedId(null), 1600);
-    onNotify("Copied to clipboard");
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify("Copied to clipboard");
+    } catch {
+      onNotify("Could not copy to clipboard");
+    }
   };
 
   return (
@@ -361,7 +369,52 @@ export function SecurityWorkspace({
               <Lock className="h-3.5 w-3.5" /> {creatingEmbed ? "Creating..." : "Create Embed"}
             </button>
           </div>
+          <p className="text-[#69756C]">Each link is shown only when you create it. Copy it before closing the panel.</p>
         </div>
+
+        {createdEmbed && (
+          <div className="space-y-2 border-b border-[#E4E8E0] bg-[#F1F8EA] p-4 text-[12px]">
+            <p role="status" className="font-semibold text-[#111813]">Embed link created for {createdEmbed.name}</p>
+            <input
+              aria-label="Embed URL"
+              readOnly
+              value={createdEmbedUrl}
+              onFocus={(event) => event.currentTarget.select()}
+              className="w-full rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5 font-mono-code"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => copyText(createdEmbedUrl)}
+                className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE]"
+              >
+                <Copy className="h-3 w-3" /> Copy URL
+              </button>
+              <button
+                type="button"
+                onClick={() => copyText(`<iframe src="${createdEmbedUrl}" width="100%" height="760" frameborder="0" style="border-radius:16px"></iframe>`)}
+                className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE]"
+              >
+                <Code className="h-3 w-3" /> Copy &lt;iframe&gt;
+              </button>
+              <a
+                href={createdEmbedUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3 py-1 font-semibold text-white hover:bg-[#163300]"
+              >
+                <ExternalLink className="h-3 w-3" /> Preview
+              </a>
+              <button
+                type="button"
+                onClick={() => setCreatedEmbed(null)}
+                className="ml-auto rounded-full px-3 py-1 font-semibold text-[#163300] hover:bg-[#E5F7D4]"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="divide-y divide-[#F1F3EE] p-4">
           {visibleEmbeds.length === 0 ? (
@@ -370,11 +423,8 @@ export function SecurityWorkspace({
             </div>
           ) : (
             visibleEmbeds.map((emb) => {
-              if (!/^[a-zA-Z0-9_-]+$/.test(emb.token)) return null;
-              const url = `${window.location.origin}/embed/${emb.token}`;
-              const iframe = `<iframe src="${url}" width="100%" height="760" frameborder="0" style="border-radius:16px"></iframe>`;
               const rptName = reportsById.get(emb.reportId)?.name;
-              const roleNameLabel = roles.find((r) => r.id === emb.roleId)?.name;
+              const roleNameLabel = roles.find((r) => r.id === emb.roleId)?.name ?? emb.roleId ?? "Full data";
 
               return (
                 <div key={emb.id} className="space-y-2 py-3 first:pt-0 last:pb-0">
@@ -383,46 +433,26 @@ export function SecurityWorkspace({
                       <div className="text-[13px] font-semibold text-[#111813]">{emb.name}</div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#69756C]">
                         <span>{rptName}</span>
-                        {roleNameLabel && (
-                          <span className="rounded-full bg-[#E0F0FF] px-2 py-0.5 font-semibold text-[#0B3359]">
-                            RLS: {roleNameLabel}
-                          </span>
-                        )}
+                        <span className="rounded-full bg-[#E0F0FF] px-2 py-0.5 font-semibold text-[#0B3359]">
+                          {roleNameLabel}
+                        </span>
                       </div>
+                      <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-[#69756C]">
+                        <span>Created <time dateTime={emb.createdAt}>{new Date(emb.createdAt).toLocaleDateString()}</time></span>
+                        {emb.expiresAt
+                          ? <span>Expires <time dateTime={emb.expiresAt}>{new Date(emb.expiresAt).toLocaleDateString()}</time></span>
+                          : <span>Never expires</span>}
+                      </div>
+                      <div className="mt-1 break-all font-mono-code text-[10px] text-[#69756C]">{emb.id}</div>
                     </div>
                     <button
                       type="button"
                       onClick={() => handleDeleteEmbed(emb.id)}
-                      className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
+                      aria-label={`Revoke ${emb.name}`}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2.5 py-1 text-[11px] font-semibold text-[#69756C] hover:text-[#B42318]"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 className="h-3 w-3" /> Revoke
                     </button>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => copyText(`url_${emb.id}`, url)}
-                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-[#F8F9F7] px-2.5 py-1 text-[11px] font-semibold text-[#111813] hover:bg-[#ECEFE9]"
-                    >
-                      {copiedId === `url_${emb.id}` ? <Check className="h-3 w-3 text-[#3B7A57]" /> : <Copy className="h-3 w-3" />}
-                      Copy URL
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => copyText(`if_${emb.id}`, iframe)}
-                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-[#F8F9F7] px-2.5 py-1 text-[11px] font-semibold text-[#111813] hover:bg-[#ECEFE9]"
-                    >
-                      {copiedId === `if_${emb.id}` ? <Check className="h-3 w-3 text-[#3B7A57]" /> : <Code className="h-3 w-3" />}
-                      Copy &lt;iframe&gt;
-                    </button>
-                    <a
-                      href={url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#163300]"
-                    >
-                      <ExternalLink className="h-3 w-3" /> Preview
-                    </a>
                   </div>
                 </div>
               );

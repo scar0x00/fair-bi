@@ -59,11 +59,17 @@ For Streamable HTTP, configure the MCP client with the `/mcp` URL and an `Author
 
 1. Stop the API, scheduler and stdio MCP processes. Back up the existing database and any adjacent metadata file. On an existing Compose volume, ensure the application user `bun` owns the files and can write to `/data`.
 2. Set `FAIR_BI_DATA_KEY` to a 64-character hexadecimal key before startup if the workspace already stores AI or connector credentials. Fair BI copies legacy metadata into `<FAIR_BI_DB_PATH>.metadata.duckdb` and converts stored credentials to AES-256-GCM. Protect backups and rotate old credentials because an older file or backup can retain their plaintext. Keep the data key outside the database and store both files together when taking a backup.
-3. Reissue embed links from Governance. Older signatures and the original demo link are revoked. A role-backed embed requires an explicit rule on each queried table or a matching active one-hop relationship. An unconfigured development signing key is generated anew at startup.
+3. Fair BI converts stored embed tokens to SHA-256 hashes at startup. Valid links bound to the current report instance keep working when `FAIR_BI_EMBED_SECRET` stays the same. Older unbound links and the original demo link are revoked. A role-backed embed requires an explicit rule on each queried table or a matching active one-hop relationship. An unconfigured development signing key is generated anew at startup.
 4. Review existing TypeScript measures before using them in reports or alerts. Use numeric and string constants, arithmetic, comparisons, ternaries, and the helpers `sum`, `avg`, `min`, `max`, `count`, and `countDistinct`. DuckDB measures support aggregate calls and a bounded set of scalar helpers including `NULLIF`, `COALESCE`, `ROUND`, and `ABS`.
 5. Review outbound destinations. HTTP/HTTPS connectors, S3 endpoints, AI providers, and alert webhooks use HTTPS with certificate verification. A trusted private origin can be added explicitly in `FAIR_BI_OUTBOUND_PRIVATE_ORIGINS`, which also permits HTTP for that origin. Database connectors use a PostgreSQL or MySQL URI with a database name, verified TLS, a read-only remote user and a single SELECT query. Set `FAIR_BI_DB_CONNECTOR_HOSTS` to exact comma-separated `hostname:port` values for trusted private DBs. S3 supports individual Parquet objects or a bounded `prefix/*.parquet` listing.
 
 CSV, JSON, and Parquet imports support up to 50,000 rows and 16 MiB per import. Dataset exports stream up to 50,000 rows. Use the report table visual for paged exploration of larger pre-existing tables.
+
+### Embed links and backups
+
+Governance shows the URL and lets you copy an iframe snippet when you create a share. Copy them before leaving or dismissing the panel. API clients receive the token in the response from `POST /api/security/embeds`. The list endpoint returns share metadata for managing and revoking links.
+
+Pre-upgrade database files, snapshots and backups can contain plaintext bearer tokens that can still open live reports. Restrict access to those copies and retire them when your retention policy allows. To rotate a link, revoke it in Governance, create a new one, and update any shared URLs and iframes. Rotate sensitive links after upgrading, especially if an older copy may have been exposed.
 
 ## Writing TypeScript Queries
 

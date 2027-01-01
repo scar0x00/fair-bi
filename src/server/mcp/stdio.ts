@@ -20,7 +20,7 @@ const security = new SecurityEngine(db);
 const askData = new AskDataEngine(db, visualEngine);
 await connectors.migrateSecrets();
 await askData.migrateSecrets();
-await security.revokeLegacyEmbeds();
+await security.revokeStaleEmbeds();
 await initializeMcpAudit(db);
 await seedDemoWorkspaceIfEmpty(db, queryEngine);
 

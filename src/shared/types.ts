@@ -297,13 +297,16 @@ export interface RlsRole {
 
 export interface EmbedLink {
   id: string;
-  token: string;
   name: string;
   reportId: string;
   roleId: string | null;
   allowFilters: boolean;
   expiresAt: string | null;
   createdAt: string;
+}
+
+export interface CreatedEmbedLink extends EmbedLink {
+  token: string;
 }
 
 export type AiProviderKind = "litellm" | "openai" | "openrouter" | "anthropic" | "gemini" | "ollama";

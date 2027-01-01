@@ -10,6 +10,7 @@ import type {
   DataAlert,
   DataConnector,
   DatasetTable,
+  CreatedEmbedLink,
   EmbedLink,
   LineageGraph,
   Measure,
@@ -240,7 +241,7 @@ export const api = {
     allowFilters?: boolean;
     expiresInDays?: number | null;
   }) =>
-    request<{ embed: EmbedLink }>("/api/security/embeds", {
+    request<{ embed: CreatedEmbedLink }>("/api/security/embeds", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
