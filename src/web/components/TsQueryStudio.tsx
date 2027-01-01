@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { DatasetTable, QueryExecutionResult, QueryRunLog, TsQuery } from "@shared/types";
 import { api } from "@web/lib/api";
+import type { ToastTone } from "@web/lib/toast";
 import {
   buildQueryPayload,
   createDraftFromQuery,
@@ -36,7 +37,7 @@ interface TsQueryStudioProps {
   queries: TsQuery[];
   datasets: DatasetTable[];
   onDataChanged: () => void;
-  onNotify: (msg: string) => void;
+  onNotify: (msg: string, tone?: ToastTone) => void;
 }
 
 const QUERY_TEMPLATES: { name: string; targetTable: string; code: string }[] = [
@@ -312,12 +313,15 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
       }
       onDataChanged();
       if (res.status === "success") {
-        onNotify(`Persisted ${res.rowCount} rows to DuckDB table "${res.targetTable}" in ${res.durationMs} ms`);
+        onNotify(
+          `Persisted ${res.rowCount} rows to DuckDB table "${res.targetTable}" in ${res.durationMs} ms`,
+          "success"
+        );
       } else {
-        onNotify(`Query error: ${res.error}`);
+        onNotify(`Query error: ${res.error || "Execution failed"}`, "error");
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Run failed");
+      onNotify(err instanceof Error ? err.message : "Run failed", "error");
     } finally {
       runningRef.current = false;
       setRunning(false);
@@ -342,9 +346,9 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
         prev.map((q) => (q.id === targetQuery.id ? { ...q, ...payload } : q))
       );
       onDataChanged();
-      onNotify("Saved TypeScript query");
+      onNotify("Saved TypeScript query", "success");
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Save failed");
+      onNotify(err instanceof Error ? err.message : "Save failed", "error");
     }
   };
 
@@ -361,7 +365,7 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
       setSelectedId(query.id);
       onDataChanged();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Failed to create query");
+      onNotify(err instanceof Error ? err.message : "Failed to create query", "error");
     }
   };
 
@@ -376,9 +380,9 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
         setSelectedId(next?.id ?? "");
       }
       onDataChanged();
-      onNotify("Deleted query");
+      onNotify("Deleted query", "success");
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Failed to delete query");
+      onNotify(err instanceof Error ? err.message : "Failed to delete query", "error");
     }
   };
 
@@ -662,16 +666,30 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
                 {bottomTab === "logs" && (
                   <div className="space-y-2 font-mono-code text-[12px]">
                     {result?.error && (
-                      <div className="rounded-xl border border-[#F5C2C0] bg-[#FFF5F5] p-3 text-[#B42318]">
-                        {result.error}
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2 rounded-xl border border-[#F5C2C0] bg-[#FFF5F5] p-3 text-[#B42318]"
+                      >
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#D92D20]" />
+                        <span className="min-w-0 whitespace-pre-wrap break-words">{result.error}</span>
                       </div>
                     )}
                     {(result?.logs ?? []).length > 0 ? (
-                      result!.logs.map((line, idx) => (
-                        <div key={idx} className="rounded-lg bg-white px-3 py-1.5 border border-[#E4E8E0] text-[#111813]">
-                          {line}
-                        </div>
-                      ))
+                      <div className="space-y-1.5">
+                        {result?.error && (
+                          <div className="pt-1 font-sans text-[11px] font-semibold text-[#69756C]">
+                            Console output before failure ({result.logs.length})
+                          </div>
+                        )}
+                        {result!.logs.map((line, idx) => (
+                          <div
+                            key={idx}
+                            className="whitespace-pre-wrap break-words rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5 text-[#111813]"
+                          >
+                            {line}
+                          </div>
+                        ))}
+                      </div>
                     ) : !result?.error ? (
                       <p className="text-[#69756C]">No console output yet. Use console.log() inside your query to inspect steps.</p>
                     ) : null}
@@ -683,19 +701,28 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
                     {runs.map((run) => (
                       <div
                         key={run.id}
-                        className="flex items-center justify-between rounded-xl border border-[#E4E8E0] bg-white px-4 py-2.5 text-[12px]"
+                        className="space-y-1.5 rounded-xl border border-[#E4E8E0] bg-white px-4 py-2.5 text-[12px]"
                       >
-                        <div className="flex items-center gap-2.5">
-                          <span
-                            className={`h-2 w-2 rounded-full ${
-                              run.status === "success" ? "bg-[#3B7A57]" : "bg-[#F04438]"
-                            }`}
-                          />
-                          <span className="font-mono-code font-semibold text-[#111813]">{run.targetTable}</span>
-                          <span className="tabular-nums text-[#515D54]">{run.rowCount} rows</span>
-                          <span className="tabular-nums text-[#69756C]">{run.durationMs} ms</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                run.status === "success" ? "bg-[#3B7A57]" : "bg-[#F04438]"
+                              }`}
+                            />
+                            <span className="font-mono-code font-semibold text-[#111813]">{run.targetTable}</span>
+                            <span className="tabular-nums text-[#515D54]">{run.rowCount} rows</span>
+                            <span className="tabular-nums text-[#69756C]">{run.durationMs} ms</span>
+                          </div>
+                          <span className="shrink-0 text-[11px] text-[#69756C]">
+                            {new Date(run.executedAt).toLocaleString()}
+                          </span>
                         </div>
-                        <span className="text-[11px] text-[#69756C]">{new Date(run.executedAt).toLocaleString()}</span>
+                        {run.error && (
+                          <div className="truncate font-mono-code text-[11px] text-[#B42318]">
+                            {run.error}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

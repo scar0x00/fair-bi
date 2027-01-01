@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  AlertCircle,
   BarChart3,
   Bot,
   CheckCircle2,
   Code2,
   Database,
   GitBranch,
+  Info,
   RefreshCw,
   Search,
   Shield,
 } from "lucide-react";
 import type { Bookmark, DatasetTable, Measure, Relationship, Report, RlsRole, TsQuery } from "@shared/types";
 import { api, type WorkspaceSession } from "@web/lib/api";
+import { createToast, getToastAppearance, type ToastMessage, type ToastTone } from "@web/lib/toast";
 import { ReportWorkspace } from "./components/ReportWorkspace";
 import { TsQueryStudio } from "./components/TsQueryStudio";
 import { DataExplorer } from "./components/DataExplorer";
@@ -94,15 +97,15 @@ function Workspace({ session, onSignOut }: { session: WorkspaceSession; onSignOu
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
 
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
+  const notify = useCallback((msg: string, tone?: ToastTone) => {
+    setToast(createToast(msg, tone));
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3600);
+    const t = setTimeout(() => setToast(null), toast.tone === "error" ? 5000 : 3600);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -143,7 +146,7 @@ function Workspace({ session, onSignOut }: { session: WorkspaceSession; onSignOu
   }, [canManage, canBookmark]);
 
   useEffect(() => {
-    loadWorkspace().catch((err) => notify(err instanceof Error ? err.message : "Failed to load workspace"));
+    loadWorkspace().catch((err) => notify(err instanceof Error ? err.message : "Failed to load workspace", "error"));
   }, [loadWorkspace, notify]);
 
   const handleRefreshAll = async () => {
@@ -152,9 +155,9 @@ function Workspace({ session, onSignOut }: { session: WorkspaceSession; onSignOu
       const res = await api.refreshAllQueries();
       await loadWorkspace();
       setRefreshNonce((n) => n + 1);
-      notify(`Refreshed ${res.refreshed} TypeScript queries topologically in Bun → DuckDB`);
+      notify(`Refreshed ${res.refreshed} TypeScript queries topologically in Bun → DuckDB`, "success");
     } catch (err) {
-      notify(err instanceof Error ? err.message : "Refresh failed");
+      notify(err instanceof Error ? err.message : "Refresh failed", "error");
     } finally {
       setRefreshing(false);
     }
@@ -284,7 +287,7 @@ function Workspace({ session, onSignOut }: { session: WorkspaceSession; onSignOu
           </button>}
           {session.canSignOut && (
             <button type="button" className="whitespace-nowrap px-2 text-xs font-semibold text-[#515D54] hover:text-[#111813]"
-              onClick={() => onSignOut().catch(() => notify("Sign-out failed."))}>
+              onClick={() => onSignOut().catch(() => notify("Sign-out failed.", "error"))}>
               Sign out
             </button>
           )}
@@ -448,15 +451,24 @@ function Workspace({ session, onSignOut }: { session: WorkspaceSession; onSignOu
       />}
 
       {/* Crisp Status Toast */}
-      {toast && (
-        <div
-          role="status"
-          className="fixed bottom-20 right-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-full border border-[#163300]/15 bg-[#111813] px-4 py-2.5 text-[12px] font-semibold text-white md:bottom-5 md:right-5"
-        >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-[#9FE870]" />
-          <span className="truncate">{toast}</span>
-        </div>
-      )}
+      {toast && (() => {
+        const appearance = getToastAppearance(toast.tone);
+        return (
+          <div
+            role={appearance.role}
+            className={`fixed bottom-20 right-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-full border px-4 py-2.5 text-[12px] font-semibold md:bottom-5 md:right-5 ${appearance.containerClassName}`}
+          >
+            {appearance.icon === "alert" ? (
+              <AlertCircle className={`h-4 w-4 shrink-0 ${appearance.iconClassName}`} />
+            ) : appearance.icon === "info" ? (
+              <Info className={`h-4 w-4 shrink-0 ${appearance.iconClassName}`} />
+            ) : (
+              <CheckCircle2 className={`h-4 w-4 shrink-0 ${appearance.iconClassName}`} />
+            )}
+            <span className="truncate">{toast.message}</span>
+          </div>
+        );
+      })()}
     </div>
   );
 }
