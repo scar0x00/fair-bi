@@ -304,6 +304,8 @@ test("imports a Parquet connector through a bounded outbound request and private
   const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(Bun.file(file)) });
   const origin = `http://127.0.0.1:${mock.port}`;
   const previous = process.env.FAIR_BI_OUTBOUND_PRIVATE_ORIGINS;
+  const previousKey = process.env.FAIR_BI_DATA_KEY;
+  process.env.FAIR_BI_DATA_KEY = randomToken();
   const app = await createFairBIServer({ dbPath: ":memory:", port: 0, seed: false, startScheduler: false });
   try {
     process.env.FAIR_BI_OUTBOUND_PRIVATE_ORIGINS = origin;
@@ -324,6 +326,8 @@ test("imports a Parquet connector through a bounded outbound request and private
     app.stop();
     if (previous === undefined) delete process.env.FAIR_BI_OUTBOUND_PRIVATE_ORIGINS;
     else process.env.FAIR_BI_OUTBOUND_PRIVATE_ORIGINS = previous;
+    if (previousKey === undefined) delete process.env.FAIR_BI_DATA_KEY;
+    else process.env.FAIR_BI_DATA_KEY = previousKey;
     mock.stop(true);
     await rm(dir, { recursive: true, force: true });
   }

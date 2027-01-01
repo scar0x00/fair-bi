@@ -1,6 +1,8 @@
 import { FairBIDatabase, escapeSqlLiteral } from "./db/duckdb";
 import { saveReport } from "./db/reports";
 import { BunQueryEngine } from "./engine/bunQueryEngine";
+import { DEMO_CONNECTOR_CONFIG, DEMO_CONNECTOR_ID } from "./engine/connectors";
+import { SecretStorage } from "./engine/secretStorage";
 import type { Report } from "@shared/types";
 
 function mulberry32(seed: number) {
@@ -1319,19 +1321,16 @@ export default async function query(ctx: QueryContext) {
   }
 
   // Seed sample External Connector (ready to configure or sync)
-  await db.metadataExec(`
-    INSERT OR REPLACE INTO _bi_connectors (id, name, type, target_table, config_json, last_status, created_at)
-    VALUES (
-      'con_sample_fx',
-      'Public Exchange Rates (REST JSON)',
-      'http_json',
-      'fx_rates_snapshot',
-      ${escapeSqlLiteral(JSON.stringify({ url: "https://open.er-api.com/v6/latest/USD", jsonPath: "" }))},
-      'idle',
-      ${escapeSqlLiteral(now)}
-    );
-
-  `);
+  const secrets = new SecretStorage();
+  const sampleConnectorJson = JSON.stringify(DEMO_CONNECTOR_CONFIG);
+  const storedSampleConnector = secrets.isConfigured
+    ? secrets.seal(sampleConnectorJson, `connector:${DEMO_CONNECTOR_ID}`)
+    : sampleConnectorJson;
+  await db.metadataExec(
+    `INSERT OR REPLACE INTO _bi_connectors (id, name, type, target_table, config_json, last_status, created_at)
+     VALUES (?, 'Public Exchange Rates (REST JSON)', 'http_json', 'fx_rates_snapshot', ?, 'idle', ?)`,
+    [DEMO_CONNECTOR_ID, storedSampleConnector, now]
+  );
 
   console.log("[fair-bi] Demo workspace seeded successfully (3 reports, 6 TS queries, bookmarks, schedules, alerts & RLS roles).");
 }

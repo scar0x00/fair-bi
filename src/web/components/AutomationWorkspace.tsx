@@ -4,7 +4,9 @@ import {
   Bell,
   CheckCircle2,
   Clock,
+  Lock,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -77,6 +79,14 @@ export function AutomationWorkspace({
   const [altOp, setAltOp] = useState<AlertOperator>("lt");
   const [altThreshold, setAltThreshold] = useState("350000");
   const [altWebhook, setAltWebhook] = useState("");
+  const [editingAlertId, setEditingAlertId] = useState<string | null>(null);
+  const [editingWebhook, setEditingWebhook] = useState("");
+  const [savingAlertId, setSavingAlertId] = useState<string | null>(null);
+  const selectedDataset = datasets.find((d) => d.name === altTable) ?? datasets[0];
+  const alertFields = altAgg === "measure"
+    ? measures.filter((m) => m.tableName === selectedDataset?.name).map((m) => ({ value: m.id, label: m.name }))
+    : (selectedDataset?.columns ?? []).map((c) => ({ value: c.name, label: c.name }));
+  const selectedAlertField = alertFields.find((field) => field.value === altField) ?? alertFields[0];
 
   const load = async () => {
     const [sRes, aRes] = await Promise.all([api.listSchedules(), api.listAlerts()]);
@@ -138,13 +148,13 @@ export function AutomationWorkspace({
   };
 
   const handleAddAlert = async () => {
-    if (creatingAlert || !altName.trim() || !altTable || !altField) return;
+    if (creatingAlert || !altName.trim() || !selectedDataset || !selectedAlertField) return;
     setCreatingAlert(true);
     try {
       await api.createAlert({
         name: altName.trim(),
-        tableName: altTable,
-        field: altField,
+        tableName: selectedDataset.name,
+        field: selectedAlertField.value,
         agg: altAgg,
         operator: altOp,
         threshold: Number(altThreshold),
@@ -185,8 +195,23 @@ export function AutomationWorkspace({
     }
   };
 
-  const selectedDataset = datasets.find((d) => d.name === altTable);
-  const tableMeasures = measures.filter((m) => m.tableName === altTable);
+  const handleSaveAlertWebhook = async (id: string, webhookUrl: string) => {
+    if (savingAlertId) return;
+    setSavingAlertId(id);
+    try {
+      const { alert } = await api.updateAlert(id, { webhookUrl });
+      setAlerts((current) => current.map((item) => item.id === id
+        ? { ...item, webhookOrigin: alert.webhookOrigin, hasWebhookUrl: alert.hasWebhookUrl }
+        : item));
+      setEditingAlertId(null);
+      setEditingWebhook("");
+      onNotify(webhookUrl ? "Updated encrypted alert webhook" : "Removed alert webhook");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to update alert webhook"));
+    } finally {
+      setSavingAlertId(null);
+    }
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -361,15 +386,15 @@ export function AutomationWorkspace({
             />
             <div className="grid grid-cols-3 gap-2">
               <select
-                value={altTable}
+                value={selectedDataset?.name ?? ""}
+                disabled={!selectedDataset}
                 onChange={(e) => {
-                  const t = e.target.value;
-                  setAltTable(t);
-                  const ds = datasets.find((d) => d.name === t);
-                  setAltField(ds?.columns[0]?.name ?? "");
+                  setAltTable(e.target.value);
+                  setAltField("");
                 }}
                 className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
               >
+                {!selectedDataset && <option value="">No datasets available</option>}
                 {datasets.map((d) => (
                   <option key={d.name} value={d.name}>
                     {d.name}
@@ -378,13 +403,7 @@ export function AutomationWorkspace({
               </select>
               <select
                 value={altAgg}
-                onChange={(e) => {
-                  const nextAgg = e.target.value as AggregationType;
-                  setAltAgg(nextAgg);
-                  if (nextAgg === "measure" && tableMeasures[0]) {
-                    setAltField(tableMeasures[0].id);
-                  }
-                }}
+                onChange={(e) => setAltAgg(e.target.value as AggregationType)}
                 className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
               >
                 <option value="sum">SUM</option>
@@ -393,21 +412,15 @@ export function AutomationWorkspace({
                 <option value="measure">TS Measure</option>
               </select>
               <select
-                value={altField}
+                value={selectedAlertField?.value ?? ""}
+                disabled={!selectedAlertField}
                 onChange={(e) => setAltField(e.target.value)}
                 className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
               >
-                {altAgg === "measure"
-                  ? (tableMeasures.length ? tableMeasures : measures).map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))
-                  : (selectedDataset?.columns ?? []).map((c) => (
-                      <option key={c.name} value={c.name}>
-                        {c.name}
-                      </option>
-                    ))}
+                {!selectedAlertField && <option value="">No fields available</option>}
+                {alertFields.map((field) => (
+                  <option key={field.value} value={field.value}>{field.label}</option>
+                ))}
               </select>
             </div>
             <div className="flex gap-2">
@@ -431,13 +444,14 @@ export function AutomationWorkspace({
               />
               <input
                 value={altWebhook}
+                autoComplete="off"
                 onChange={(e) => setAltWebhook(e.target.value)}
                 placeholder="Webhook URL (optional)"
                 className="min-w-0 flex-1 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
               />
               <button
                 type="button"
-                disabled={creatingAlert}
+                disabled={creatingAlert || !selectedAlertField || !altName.trim()}
                 onClick={handleAddAlert}
                 className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
               >
@@ -448,41 +462,120 @@ export function AutomationWorkspace({
 
           <div className="divide-y divide-[#F1F3EE] p-4">
             {alerts.map((a) => (
-              <div key={a.id} className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    {a.lastStatus === "triggered" ? (
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-[#B54708]" />
-                    ) : (
-                      <CheckCircle2 className="h-4 w-4 shrink-0 text-[#3B7A57]" />
-                    )}
-                    <span className="truncate text-[13px] font-semibold text-[#111813]">{a.name}</span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                        a.lastStatus === "triggered"
-                          ? "bg-[#FEF3BA] text-[#3C2F00]"
-                          : "bg-[#E5F7D4] text-[#163300]"
-                      }`}
-                    >
-                      {a.lastStatus}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 font-mono-code text-[11px] text-[#69756C] tabular-nums">
-                    {a.tableName}.{a.field} {OP_LABELS[a.operator]} {a.threshold.toLocaleString()}
-                    {a.lastValue != null && (
-                      <span className="ml-2 font-semibold text-[#111813]">
-                        (current: {Math.round(a.lastValue * 100) / 100})
+              <div key={a.id} className="py-3 first:pt-0 last:pb-0">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {a.lastStatus === "triggered" ? (
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-[#B54708]" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-[#3B7A57]" />
+                      )}
+                      <span className="truncate text-[13px] font-semibold text-[#111813]">{a.name}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                          a.lastStatus === "triggered"
+                            ? "bg-[#FEF3BA] text-[#3C2F00]"
+                            : "bg-[#E5F7D4] text-[#163300]"
+                        }`}
+                      >
+                        {a.lastStatus}
                       </span>
+                    </div>
+                    <div className="mt-0.5 font-mono-code text-[11px] text-[#69756C] tabular-nums">
+                      {a.tableName}.{a.field} {OP_LABELS[a.operator]} {a.threshold.toLocaleString()}
+                      {a.lastValue != null && (
+                        <span className="ml-2 font-semibold text-[#111813]">
+                          (current: {Math.round(a.lastValue * 100) / 100})
+                        </span>
+                      )}
+                    </div>
+                    {a.hasWebhookUrl && (
+                      <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-[#F1F3EE] px-2 py-0.5 font-mono-code text-[10px] text-[#515D54]">
+                        <Lock className="h-2.5 w-2.5 shrink-0 text-[#3B7A57]" />
+                        <span className="truncate">
+                          {a.webhookOrigin ? `${a.webhookOrigin}/•••` : "Encrypted webhook configured"}
+                        </span>
+                      </div>
                     )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={savingAlertId !== null}
+                      onClick={() => {
+                        if (editingAlertId === a.id) {
+                          setEditingAlertId(null);
+                          setEditingWebhook("");
+                        } else {
+                          setEditingAlertId(a.id);
+                          setEditingWebhook("");
+                        }
+                      }}
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:bg-[#F1F3EE] hover:text-[#111813]"
+                      title={a.hasWebhookUrl ? "Replace or remove webhook" : "Add webhook"}
+                      aria-label={a.hasWebhookUrl ? "Edit webhook" : "Add webhook"}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingAlertId === a.id}
+                      onClick={() => handleDeleteAlert(a.id)}
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
+                      title="Delete alert"
+                      aria-label="Delete alert"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleDeleteAlert(a.id)}
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                {editingAlertId === a.id && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-[#E4E8E0] bg-[#FAFBF9] p-2.5 text-[12px]">
+                    <input
+                      value={editingWebhook}
+                      autoComplete="off"
+                      disabled={savingAlertId === a.id}
+                      aria-label="New webhook URL"
+                      onChange={(e) => setEditingWebhook(e.target.value)}
+                      placeholder={
+                        a.hasWebhookUrl
+                          ? "Enter new webhook URL to replace existing"
+                          : "https://hooks.example.com/..."
+                      }
+                      className="min-w-[200px] flex-1 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingAlertId === a.id || !editingWebhook.trim()}
+                      onClick={() => handleSaveAlertWebhook(a.id, editingWebhook.trim())}
+                      className="rounded-full bg-[#111813] px-3 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-50"
+                    >
+                      {savingAlertId === a.id ? "Saving..." : "Save URL"}
+                    </button>
+                    {a.hasWebhookUrl && (
+                      <button
+                        type="button"
+                        disabled={savingAlertId === a.id}
+                        onClick={() => handleSaveAlertWebhook(a.id, "")}
+                        className="rounded-full border border-[#F5C2C0] bg-white px-3 py-1.5 font-semibold text-[#B42318] hover:bg-[#FFF5F5] disabled:opacity-50"
+                      >
+                        Remove
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={savingAlertId === a.id}
+                      onClick={() => {
+                        setEditingAlertId(null);
+                        setEditingWebhook("");
+                      }}
+                      className="rounded-full px-2.5 py-1.5 font-semibold text-[#515D54] hover:text-[#111813]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

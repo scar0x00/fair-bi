@@ -1,15 +1,20 @@
 import { describe, expect, test, afterAll } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { createFairBIServer } from "./index";
 
 describe("Fair BI backend (DuckDB + Bun TS Query Engine)", () => {
   let app: Awaited<ReturnType<typeof createFairBIServer>>;
   let baseUrl = "";
+  const previousDataKey = process.env.FAIR_BI_DATA_KEY;
 
   afterAll(() => {
     app?.stop();
+    if (previousDataKey === undefined) delete process.env.FAIR_BI_DATA_KEY;
+    else process.env.FAIR_BI_DATA_KEY = previousDataKey;
   });
 
   test("boots with DuckDB, seeds demo workspace, and runs TS queries in Bun", async () => {
+    process.env.FAIR_BI_DATA_KEY = randomBytes(32).toString("hex");
     app = await createFairBIServer({ dbPath: ":memory:", port: 0, seed: true });
     baseUrl = `http://127.0.0.1:${app.server.port}`;
 

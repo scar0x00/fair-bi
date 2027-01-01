@@ -15,7 +15,48 @@ export function originList(value = ""): Set<string> {
   }));
 }
 
+const ALLOWED_OUTBOUND_PROTOCOLS = new Set(["http:", "https:", "s3:", "postgres:", "postgresql:", "mysql:"]);
+const controlCharacters = /[\u0000-\u001f\u007f]/;
+
+export function hasRedactedUrlPlaceholder(value: string): boolean {
+  return value.replace(/%e2%80%a2/gi, "•").includes("•••");
+}
+
+export function redactOutboundUrl(
+  value: string,
+  options?: { allowSchemelessHost?: boolean }
+): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || controlCharacters.test(value)) return null;
+  let candidate = trimmed;
+  if (!trimmed.includes("://")) {
+    if (!options?.allowSchemelessHost) return null;
+    if (/[\s@?#\\]/.test(trimmed)) return null;
+    candidate = `https://${trimmed}`;
+  }
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (!ALLOWED_OUTBOUND_PROTOCOLS.has(url.protocol) || !url.hostname || url.hostname.includes("%")) {
+    return null;
+  }
+  if (!trimmed.includes("://") &&
+      !url.port &&
+      url.hostname !== "localhost" &&
+      !url.hostname.includes(".") &&
+      !url.hostname.startsWith("[")) {
+    return null;
+  }
+  return `${url.protocol}//${url.host}`;
+}
+
 export function outboundUrl(value: string): URL {
+  if (controlCharacters.test(value) || hasRedactedUrlPlaceholder(value)) {
+    throw new HttpError(400, "Invalid outbound URL.");
+  }
   let url: URL;
   try {
     url = new URL(value);
@@ -42,7 +83,7 @@ async function resolveAddresses(host: string, signal: AbortSignal) {
     const onAbort = () => reject(signal.reason);
     if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
-    lookup(host, { all: true }).then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    lookup(host, { all: true }).then(resolve, () => reject(new HttpError(502, "Outbound host could not be resolved."))).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 
@@ -101,13 +142,13 @@ export async function safeFetch(
         }
         chunks.push(chunk);
       });
-      res.on("error", reject);
+      res.on("error", () => reject(new HttpError(502, "Outbound request failed.")));
       res.on("end", () => {
         const body = res.statusCode === 204 || res.statusCode === 205 ? null : Buffer.concat(chunks);
         resolve(new Response(body, { status: res.statusCode, headers: { "content-type": String(res.headers["content-type"] ?? "") } }));
       });
     });
-    req.on("error", reject);
+    req.on("error", () => reject(new HttpError(502, "Outbound request failed.")));
     req.end(init.body);
   });
 }
