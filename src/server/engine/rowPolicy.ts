@@ -325,50 +325,53 @@ export async function composeRowPolicyClause(
     children: new Map(),
   };
 
-  const needsTraversal = [...rulesByTable.keys()].some((tableKey) => tableKey !== targetKey);
-  if (needsTraversal) {
-    const { parent, edgeToParent } = buildValidatedComponentTree(graph, targetKey);
+  // Only rules whose tables are reachable in the queried table's semantic
+  // relationship component apply to this query. Disconnected rule tables (for
+  // example, a role covering two unrelated datasets) must not make every query
+  // unusable, while a component without any rule still fails closed.
+  const { parent, edgeToParent } = buildValidatedComponentTree(graph, targetKey);
+  const relevantRuleTables = [...rulesByTable.keys()].filter((tableKey) => parent.has(tableKey));
+  if (relevantRuleTables.length === 0) {
+    throw new HttpError(403, NO_POLICY_ERROR);
+  }
 
-    for (const [policyTableKey, tableRules] of rulesByTable) {
-      if (policyTableKey === targetKey) continue;
-      if (!parent.has(policyTableKey)) {
-        throw new HttpError(403, NO_POLICY_ERROR);
-      }
+  for (const policyTableKey of relevantRuleTables) {
+    if (policyTableKey === targetKey) continue;
+    const tableRules = rulesByTable.get(policyTableKey)!;
 
-      const pathTables: string[] = [];
-      let cursor: string | null = policyTableKey;
-      while (cursor !== null && cursor !== targetKey) {
-        pathTables.push(cursor);
-        cursor = parent.get(cursor) ?? null;
-      }
-      if (cursor !== targetKey) {
-        throw new HttpError(403, NO_POLICY_ERROR);
-      }
-      pathTables.reverse();
-
-      let currentNode = root;
-      for (const nextTableKey of pathTables) {
-        let childEntry = currentNode.children.get(nextTableKey);
-        if (!childEntry) {
-          const edge = edgeToParent.get(nextTableKey);
-          if (!edge) {
-            throw new HttpError(403, AMBIGUOUS_REL_ERROR);
-          }
-          childEntry = {
-            edge,
-            node: {
-              tableKey: nextTableKey,
-              tableName: nextTableKey,
-              directRules: [],
-              children: new Map(),
-            },
-          };
-          currentNode.children.set(nextTableKey, childEntry);
-        }
-        currentNode = childEntry.node;
-      }
-      currentNode.directRules = tableRules;
+    const pathTables: string[] = [];
+    let cursor: string | null = policyTableKey;
+    while (cursor !== null && cursor !== targetKey) {
+      pathTables.push(cursor);
+      cursor = parent.get(cursor) ?? null;
     }
+    if (cursor !== targetKey) {
+      throw new HttpError(403, NO_POLICY_ERROR);
+    }
+    pathTables.reverse();
+
+    let currentNode = root;
+    for (const nextTableKey of pathTables) {
+      let childEntry = currentNode.children.get(nextTableKey);
+      if (!childEntry) {
+        const edge = edgeToParent.get(nextTableKey);
+        if (!edge) {
+          throw new HttpError(403, AMBIGUOUS_REL_ERROR);
+        }
+        childEntry = {
+          edge,
+          node: {
+            tableKey: nextTableKey,
+            tableName: nextTableKey,
+            directRules: [],
+            children: new Map(),
+          },
+        };
+        currentNode.children.set(nextTableKey, childEntry);
+      }
+      currentNode = childEntry.node;
+    }
+    currentNode.directRules = tableRules;
   }
 
   const renderNode = async (node: PolicyTreeNode): Promise<string> => {
