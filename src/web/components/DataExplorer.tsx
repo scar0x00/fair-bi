@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type { ColumnProfile, ConnectorType, DataConnector, DatasetTable, TableColumn } from "@shared/types";
 import { api } from "@web/lib/api";
+import { ProfileStripSkeleton, TableSkeleton } from "./Skeletons";
 
 interface DataExplorerProps {
   datasets: DatasetTable[];
@@ -753,7 +754,9 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
             )}
 
             {/* Column Profiling Strip */}
-            {profile.length > 0 && (
+            {loading && profile.length === 0 ? (
+              <ProfileStripSkeleton count={5} />
+            ) : profile.length > 0 ? (
               <div className="no-scrollbar flex gap-2.5 overflow-x-auto border-b border-[#E4E8E0] bg-[#FAFBF9] px-4 py-2.5 sm:px-5">
                 {profile.map((col) => (
                   <div
@@ -773,11 +776,17 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                   </div>
                 ))}
               </div>
-            )}
+            ) : null}
 
             {/* Paginated Data Table */}
             <div className="min-h-0 flex-1 overflow-auto p-4 pb-20 sm:p-5 md:pb-5">
-              <div className="overflow-auto rounded-2xl border border-[#E4E8E0] bg-white">
+              {loading && rows.length === 0 ? (
+                <TableSkeleton rows={8} cols={Math.max(4, columns.length || 5)} />
+              ) : (
+              <div
+                data-refetching={loading ? "true" : "false"}
+                className="fair-refetch-surface overflow-auto rounded-2xl border border-[#E4E8E0] bg-white"
+              >
                 <table className="w-full border-collapse text-left text-[12px] tabular-nums">
                   <thead className="sticky top-0 bg-[#F6F7F5]">
                     <tr>
@@ -803,13 +812,7 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#F1F3EE]">
-                    {loading ? (
-                      <tr>
-                        <td colSpan={Math.max(1, columns.length)} className="px-4 py-10 text-center text-[#69756C]">
-                          Querying DuckDB...
-                        </td>
-                      </tr>
-                    ) : rows.length === 0 ? (
+                    {rows.length === 0 ? (
                       <tr>
                         <td colSpan={Math.max(1, columns.length)} className="px-4 py-10 text-center text-[#69756C]">
                           No matching rows.
@@ -833,6 +836,7 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
 
             <div className="hidden items-center justify-between border-t border-[#E4E8E0] bg-white px-5 py-2 text-[12px] text-[#515D54] md:flex">

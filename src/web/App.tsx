@@ -20,6 +20,7 @@ import { AutomationWorkspace } from "./components/AutomationWorkspace";
 import { McpWorkspace } from "./components/McpWorkspace";
 import { CommandPalette } from "./components/CommandPalette";
 import { EmbedReportView } from "./components/EmbedReportView";
+import { WorkspaceBootSkeleton } from "./components/Skeletons";
 
 type WorkspaceTab = "report" | "queries" | "data" | "model" | "automation" | "mcp";
 
@@ -42,6 +43,7 @@ export function App() {
   const [activeReportId, setActiveReportId] = useState<string>("");
   const [pendingBookmark, setPendingBookmark] = useState<Bookmark | null>(null);
   const [runtimeInfo, setRuntimeInfo] = useState<string>("Bun · DuckDB");
+  const [booting, setBooting] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -94,7 +96,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    loadWorkspace().catch((err) => notify(err instanceof Error ? err.message : "Failed to load workspace"));
+    loadWorkspace()
+      .catch((err) => notify(err instanceof Error ? err.message : "Failed to load workspace"))
+      .finally(() => setBooting(false));
   }, [loadWorkspace, notify]);
 
   const handleRefreshAll = async () => {
@@ -173,7 +177,7 @@ export function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-semibold transition-colors duration-150 ${
+                className={`pressable inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-semibold ${
                   active ? "bg-[#111813] text-white" : "text-[#515D54] hover:text-[#111813]"
                 }`}
               >
@@ -214,7 +218,7 @@ export function App() {
             type="button"
             onClick={() => setPaletteOpen(true)}
             aria-label="Command palette"
-            className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#E4E8E0] bg-[#F8F9F7] text-[#515D54] hover:border-[#CFD6CA] hover:text-[#111813] lg:h-auto lg:w-auto lg:gap-1.5 lg:px-3 lg:py-1.5"
+            className="pressable inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#E4E8E0] bg-[#F8F9F7] text-[#515D54] hover:border-[#CFD6CA] hover:text-[#111813] lg:h-auto lg:w-auto lg:gap-1.5 lg:px-3 lg:py-1.5"
           >
             <Search className="h-3.5 w-3.5" />
             <span className="hidden text-[12px] font-medium lg:inline">Search</span>
@@ -227,7 +231,7 @@ export function App() {
             type="button"
             onClick={handleRefreshAll}
             disabled={refreshing}
-            className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full bg-[#9FE870] px-3 sm:px-3.5 text-[12px] font-bold text-[#122B05] transition-colors hover:bg-[#8FDE5D] disabled:opacity-60"
+            className="pressable inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full bg-[#9FE870] px-3 sm:px-3.5 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
             <span className="hidden sm:inline">{refreshing ? "Refreshing..." : "Refresh All"}</span>
@@ -235,6 +239,8 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {refreshing && <div className="fair-loading-bar shrink-0" aria-label="Refreshing datasets" />}
 
       {/* Active RLS View-As Banner */}
       {activeRoleId && (
@@ -257,7 +263,11 @@ export function App() {
 
       {/* Active Workspace */}
       <main className="min-h-0 flex-1 overflow-hidden">
-        {tab === "report" && (
+        {booting ? (
+          <WorkspaceBootSkeleton />
+        ) : (
+          <>
+            {tab === "report" && (
           <ReportWorkspace
             reports={reports}
             report={activeReport}
@@ -343,6 +353,8 @@ export function App() {
             onNotify={notify}
           />
         )}
+          </>
+        )}
       </main>
 
       {/* Mobile Floating Dark Pill Navigation (Inspired by Reference #2!) */}
@@ -359,7 +371,7 @@ export function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`flex items-center gap-1.5 rounded-full px-3 py-2 text-[11px] font-semibold transition-colors ${
+                className={`pressable flex items-center gap-1.5 rounded-full px-3 py-2 text-[11px] font-semibold ${
                   active ? "bg-[#C9F84A] text-[#122B05]" : "text-white/80 hover:text-white"
                 }`}
               >
@@ -371,7 +383,7 @@ export function App() {
         </div>
       </nav>
 
-      {/* Command Palette */}
+      {/* Command Palette (instant open/close — keyboard-initiated 100+/day action, zero animation per emil-design-eng) */}
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
@@ -390,11 +402,11 @@ export function App() {
         onRefreshAll={handleRefreshAll}
       />
 
-      {/* Crisp Status Toast */}
+      {/* Crisp Status Toast (CSS transition via @starting-style, retargets cleanly) */}
       {toast && (
         <div
           role="status"
-          className="fixed bottom-20 right-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-full border border-[#163300]/15 bg-[#111813] px-4 py-2.5 text-[12px] font-semibold text-white md:bottom-5 md:right-5"
+          className="fair-toast fixed bottom-20 right-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-full border border-[#163300]/15 bg-[#111813] px-4 py-2.5 text-[12px] font-semibold text-white md:bottom-5 md:right-5"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0 text-[#9FE870]" />
           <span className="truncate">{toast}</span>

@@ -35,6 +35,11 @@
   --tint-blush-ink: #4f1436;
   --tint-blush-sub: #7a2d5a;
 
+  /* Emil Kowalski motion curve tokens */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
   --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
@@ -77,6 +82,13 @@
     outline: 2px solid #163300;
     outline-offset: 2px;
   }
+
+  button,
+  a,
+  select,
+  summary {
+    -webkit-tap-highlight-color: transparent;
+  }
 }
 
 .font-mono-code {
@@ -93,6 +105,180 @@
 }
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* === Micro-interactions (Emil Design Engineering) === */
+
+/* Tactile button & chip press feedback (160ms ease-out, exact properties) */
+.pressable {
+  transition:
+    transform 160ms var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    opacity 150ms ease;
+}
+
+.pressable:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Interactive visual card surface (pointer-gated hover) */
+.fair-card {
+  transition:
+    border-color 160ms ease,
+    box-shadow 180ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .fair-card:hover {
+    border-color: #cfd6ca;
+  }
+}
+
+/* Smooth crossfade while a chart or table re-queries under new filters */
+.fair-refetch-surface {
+  transition:
+    opacity 180ms var(--ease-out),
+    filter 180ms var(--ease-out);
+}
+
+.fair-refetch-surface[data-refetching="true"] {
+  opacity: 0.6;
+  filter: blur(1px);
+}
+
+/* GPU-composited skeleton shimmer (transform-only, zero layout/paint thrash) */
+.fair-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: #e9ede6;
+}
+
+.fair-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.58) 50%,
+    transparent 100%
+  );
+  animation: fair-shimmer-sweep 1.35s linear infinite;
+}
+
+.fair-shimmer-tinted {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(17, 24, 19, 0.08);
+}
+
+.fair-shimmer-tinted::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.45) 50%,
+    transparent 100%
+  );
+  animation: fair-shimmer-sweep 1.35s linear infinite;
+}
+
+@keyframes fair-shimmer-sweep {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* Indeterminate top hairline loading bar (GPU transform) */
+.fair-loading-bar {
+  position: relative;
+  overflow: hidden;
+  height: 2px;
+  background-color: #e5f7d4;
+}
+
+.fair-loading-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: linear-gradient(90deg, transparent, #163300 45%, #87db48 80%, transparent);
+  transform: translateX(-120%);
+  animation: fair-bar-slide 1.1s var(--ease-in-out) infinite;
+}
+
+@keyframes fair-bar-slide {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+/* Entry transitions using @starting-style (no keyframes on interactive reveals) */
+.fair-reveal {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.99);
+  }
+}
+
+.fair-backdrop {
+  opacity: 1;
+  transition: opacity 220ms var(--ease-out);
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+.fair-modal {
+  transform-origin: center;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 220ms var(--ease-out),
+    transform 220ms var(--ease-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+.fair-drawer-right {
+  transform: translateX(0);
+  transition: transform 280ms var(--ease-drawer);
+
+  @starting-style {
+    transform: translateX(100%);
+  }
+}
+
+.fair-toast {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 220ms ease,
+    transform 220ms ease;
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(14px) scale(0.97);
+  }
 }
 
 /* Mobile-first Power BI Responsive Report Grid */
@@ -174,18 +360,37 @@
   font-weight: 600;
 }
 
-@keyframes fair-pulse {
-  0%,
-  100% {
+/* Reduced motion: preserve comprehension via opacity, remove movement */
+@media (prefers-reduced-motion: reduce) {
+  .pressable:active:not(:disabled) {
+    transform: none;
+  }
+
+  .fair-shimmer::after,
+  .fair-shimmer-tinted::after {
+    animation: none;
+    transform: none;
+    background: none;
+  }
+
+  .fair-loading-bar::after {
+    animation: none;
+    width: 100%;
+    transform: none;
     opacity: 0.45;
   }
-  50% {
-    opacity: 0.85;
-  }
-}
 
-.skeleton-pulse {
-  animation: fair-pulse 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  .fair-reveal,
+  .fair-modal,
+  .fair-drawer-right,
+  .fair-toast {
+    transition: opacity 150ms ease;
+
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
+  }
 }
 
 @media print {
