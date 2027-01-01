@@ -13,6 +13,10 @@ export class SecretStorage {
     }
   }
 
+  get isConfigured(): boolean {
+    return Boolean(this.key);
+  }
+
   encrypted(value: string) {
     return value.startsWith(prefix);
   }

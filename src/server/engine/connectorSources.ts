@@ -25,7 +25,8 @@ type S3Options = {
 };
 
 export async function readS3Parquet(config: S3Options): Promise<Uint8Array[]> {
-  const uri = new URL(config.s3Uri);
+  let uri: URL;
+  try { uri = new URL(config.s3Uri); } catch { throw new HttpError(400, "Invalid S3 object URL."); }
   if (uri.protocol !== "s3:" || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(uri.hostname) ||
       uri.username || uri.password || uri.port || uri.search || uri.hash) {
     throw new HttpError(400, "Invalid S3 object URL.");
@@ -130,7 +131,8 @@ export async function readRemoteDatabase(
     return rows.map((row) => normalizeJsonValue(row) as Record<string, unknown>);
   } catch (error) {
     if (timedOut) throw new HttpError(408, "The database connector timed out.");
-    throw error;
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, "Database connector failed.");
   } finally {
     clearTimeout(timer);
     await sql.close({ timeout: 0 });

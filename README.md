@@ -71,6 +71,16 @@ Governance shows the URL and lets you copy an iframe snippet when you create a s
 
 Pre-upgrade database files, snapshots and backups can contain plaintext bearer tokens that can still open live reports. Restrict access to those copies and retire them when your retention policy allows. To rotate a link, revoke it in Governance, create a new one, and update any shared URLs and iframes. Rotate sensitive links after upgrading, especially if an older copy may have been exposed.
 
+### Connector & alert URLs and backups
+
+Fair BI encrypts all external connector configurations (including URLs, endpoints, S3 URIs, connection strings, headers, and keys) and alert webhook URLs at rest using AES-256-GCM with `FAIR_BI_DATA_KEY`. API and MCP responses return only the redacted origin (without userinfo, paths, query parameters, or fragments) and a presence indicator. `FAIR_BI_DATA_KEY` must be configured before creating or updating any connector or alert webhook URL, and before starting against a metadata database that contains unencrypted legacy entries.
+
+When upgrading from an older version, Fair BI encrypts existing plaintext connector configs and alert webhook URLs, scrubs legacy connector error strings, and rewrites the metadata database file to clear freed pages. Because pre-upgrade database files, snapshots, and backups may still retain plaintext URLs or webhook capabilities:
+
+- Restrict access to pre-upgrade database files and backups, and retire them when your retention policy allows.
+- Keep `FAIR_BI_DATA_KEY` stored separately from database backups and back up both `<FAIR_BI_DB_PATH>` and `<FAIR_BI_DB_PATH>.metadata.duckdb` together.
+- Rotate any previously plaintext incoming alert webhook URLs (via the edit action in **Automation → Schedules & Alerts** or `PATCH /api/alerts/:id`) and any credential-bearing connector URLs, API tokens, or database credentials (by recreating the connector in **Data → External Connectors** or via the API).
+
 ## Writing TypeScript Queries
 
 ```ts

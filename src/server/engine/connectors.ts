@@ -3,7 +3,7 @@ import { z } from "zod";
 import { FairBIDatabase, sanitizeIdentifier } from "../db/duckdb";
 import { HttpError } from "../httpError";
 import { importRows, parseInput } from "../schemas";
-import { safeFetch, outboundUrl } from "./safeFetch";
+import { safeFetch, outboundUrl, redactOutboundUrl } from "./safeFetch";
 import { SecretStorage } from "./secretStorage";
 import { readRemoteDatabase, readS3Parquet } from "./connectorSources";
 import type { ConnectorType, DataConnector } from "@shared/types";
@@ -23,15 +23,38 @@ const configSchemas = {
 };
 
 const opaque = /secret|token|password|key|auth|connection/i;
+const urlFields = new Set(["url", "endpoint", "s3Uri"]);
+const SEEDED_DEMO_CONNECTOR_ID = "con_sample_fx";
+const SEEDED_DEMO_CONNECTOR_URL = "https://open.er-api.com/v6/latest/USD";
+
+function hasLegacySecrets(config: Record<string, unknown>) {
+  return Object.entries(config).some(([key, value]) => {
+    if (opaque.test(key)) return Boolean(value);
+    if (!urlFields.has(key) || typeof value !== "string") return false;
+    let url: URL;
+    try {
+      url = new URL(value.includes("://") || key !== "endpoint" ? value : `https://${value}`);
+    } catch {
+      return true;
+    }
+    return Boolean(url.username || url.password || url.search || url.hash);
+  });
+}
 
 function hasSecrets(config: Record<string, unknown>) {
   return Object.entries(config).some(([key, value]) => {
     if (opaque.test(key)) return Boolean(value);
-    if (!["url", "endpoint", "s3Uri"].includes(key) || typeof value !== "string") return false;
-    let url: URL;
-    try { url = new URL(value.includes("://") ? value : `https://${value}`); } catch { return true; }
-    return Boolean(url.username || url.password || url.search);
+    if (urlFields.has(key)) return typeof value === "string" && value.trim().length > 0;
+    return false;
   });
+}
+
+function isSeededDemoConnector(row: ConnectorRow, config: Record<string, unknown>) {
+  return row.id === SEEDED_DEMO_CONNECTOR_ID &&
+    row.type === "http_json" &&
+    config.url === SEEDED_DEMO_CONNECTOR_URL &&
+    !config.authHeader &&
+    !hasLegacySecrets(config);
 }
 
 export function extractJsonPath(data: unknown, dotPath?: string): unknown {
@@ -45,17 +68,16 @@ export function extractJsonPath(data: unknown, dotPath?: string): unknown {
 }
 
 function publicConfig(config: Record<string, unknown>) {
-  const safe: Record<string, unknown> = { hasSecret: hasSecrets(config) };
-  for (const key of ["url", "jsonPath", "s3Uri", "region", "endpoint"]) {
+  const safe: Record<string, unknown> = { hasSecret: hasSecrets(config) || hasLegacySecrets(config) };
+  for (const key of ["url", "jsonPath", "s3Uri", "region", "endpoint", "connectionString"]) {
     const value = config[key];
     if (typeof value !== "string") continue;
-    if (["url", "endpoint", "s3Uri"].includes(key)) {
-      try {
-        const url = new URL(value.includes("://") ? value : `https://${value}`);
-        safe[key] = `${url.protocol}//${url.host}`;
-      } catch {
-        // Legacy connector locations may no longer be valid.
-      }
+    if (urlFields.has(key)) {
+      const redacted = redactOutboundUrl(value, { allowSchemelessHost: key === "endpoint" });
+      if (redacted) safe[key] = redacted;
+    } else if (key === "connectionString") {
+      const redacted = redactOutboundUrl(value);
+      if (redacted) safe.connectionOrigin = redacted;
     } else {
       safe[key] = value;
     }
@@ -96,16 +118,45 @@ export class ConnectorEngine {
     };
   }
 
-  async migrateSecrets() {
-    const rows = await this.db.metadataQuery<ConnectorRow>("SELECT * FROM _bi_connectors");
+  async migrateSecrets(): Promise<boolean> {
+    const rows = await this.db.metadataQuery<ConnectorRow & { last_error: string | null }>("SELECT * FROM _bi_connectors");
+    let migrated = false;
     for (const row of rows) {
-      if (this.secrets.encrypted(row.config_json)) continue;
-      const config = this.readConfig(row);
-      if (hasSecrets(config)) {
-        await this.db.metadataExec("UPDATE _bi_connectors SET config_json = ?, last_error = NULL WHERE id = ?",
-          [this.secrets.seal(row.config_json, `connector:${row.id}`), row.id]);
+      const needsErrorScrub = row.last_error !== null && row.last_error !== "Connector sync failed.";
+      const sanitizedError = row.last_status === "error" ? "Connector sync failed." : null;
+      if (this.secrets.encrypted(row.config_json)) {
+        if (needsErrorScrub) {
+          await this.db.metadataExec("UPDATE _bi_connectors SET last_error = ? WHERE id = ?", [sanitizedError, row.id]);
+          migrated = true;
+        }
+        continue;
+      }
+      let config: Record<string, unknown>;
+      try {
+        config = JSON.parse(row.config_json) as Record<string, unknown>;
+      } catch {
+        await this.db.metadataExec("UPDATE _bi_connectors SET config_json = ?, last_error = ? WHERE id = ?",
+          [this.secrets.seal(row.config_json, `connector:${row.id}`), sanitizedError, row.id]);
+        migrated = true;
+        continue;
+      }
+      if (!this.secrets.isConfigured && isSeededDemoConnector(row, config)) {
+        if (needsErrorScrub) {
+          await this.db.metadataExec("UPDATE _bi_connectors SET last_error = ? WHERE id = ?", [sanitizedError, row.id]);
+          migrated = true;
+        }
+        continue;
+      }
+      if (hasSecrets(config) || hasLegacySecrets(config)) {
+        await this.db.metadataExec("UPDATE _bi_connectors SET config_json = ?, last_error = ? WHERE id = ?",
+          [this.secrets.seal(row.config_json, `connector:${row.id}`), sanitizedError, row.id]);
+        migrated = true;
+      } else if (needsErrorScrub) {
+        await this.db.metadataExec("UPDATE _bi_connectors SET last_error = ? WHERE id = ?", [sanitizedError, row.id]);
+        migrated = true;
       }
     }
+    return migrated;
   }
 
   async listConnectors(): Promise<DataConnector[]> {
@@ -117,13 +168,16 @@ export class ConnectorEngine {
     const config = parseInput(configSchemas[input.type] as z.ZodType<Record<string, unknown>>, input.config);
     if (typeof config.url === "string") outboundUrl(config.url);
     if (typeof config.endpoint === "string") outboundUrl(config.endpoint.includes("://") ? config.endpoint : `https://${config.endpoint}`);
+    if (typeof config.s3Uri === "string" && config.s3Uri.includes("•••")) throw new HttpError(400, "Invalid outbound URL.");
+    if (typeof config.connectionString === "string" && config.connectionString.includes("•••")) throw new HttpError(400, "Invalid connection string.");
     const id = `con_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const target = sanitizeIdentifier(input.targetTable);
     const json = JSON.stringify(config);
+    const storedConfig = this.secrets.seal(json, `connector:${id}`);
     await this.db.metadataExec(
       "INSERT INTO _bi_connectors (id, name, type, target_table, config_json, last_status, created_at) VALUES (?, ?, ?, ?, ?, 'idle', ?)",
-      [id, input.name, input.type, target, hasSecrets(config) ? this.secrets.seal(json, `connector:${id}`) : json, now]
+      [id, input.name, input.type, target, storedConfig, now]
     );
     return this.format({
       id, name: input.name, type: input.type, target_table: target, config_json: "",

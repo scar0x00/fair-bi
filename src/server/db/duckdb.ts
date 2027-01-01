@@ -232,6 +232,80 @@ export class FairBIDatabase {
     }
   }
 
+  async compactMetadata(): Promise<void> {
+    if (this.dbPath === ":memory:") return;
+    const rawMetadataPath = `${this.dbPath}.metadata.duckdb`;
+    if (!fs.existsSync(rawMetadataPath)) return;
+    const metadataPath = fs.realpathSync(rawMetadataPath);
+    await this.enqueue(async () => {
+      // Close active metadata handles before opening for compaction and renaming.
+      try {
+        this.metadataConn?.closeSync();
+      } catch {
+        // ignore
+      }
+      try {
+        this.metadataInstance?.closeSync();
+      } catch {
+        // ignore
+      }
+      const instance = await DuckDBInstance.create(metadataPath, {
+        ...lockedDuckDBOptions,
+        enable_external_access: "true",
+      });
+      const conn = await instance.connect();
+      let stagingDir: string | undefined;
+      let connClosed = false;
+      let instanceClosed = false;
+      const closeSource = () => {
+        try {
+          if (!connClosed) {
+            connClosed = true;
+            conn.closeSync();
+          }
+        } finally {
+          if (!instanceClosed) {
+            instanceClosed = true;
+            instance.closeSync();
+          }
+        }
+      };
+      try {
+        const [[name]] = (await conn.runAndReadAll("SELECT current_database()")).getRows();
+        stagingDir = fs.mkdtempSync(path.join(path.dirname(metadataPath), ".fair-bi-secret-compact-"));
+        const stagedPath = path.join(stagingDir, "metadata.duckdb");
+        const source = quoteCatalogIdentifier(String(name));
+        const target = `bi_secret_compact_${randomUUID().replaceAll("-", "")}`;
+        await conn.run(`SET allowed_directories = [${escapeSqlLiteral(stagingDir)}]`);
+        await conn.run("SET enable_external_access = false");
+        await conn.run(`ATTACH ${escapeSqlLiteral(stagedPath)} AS ${target}`);
+        await conn.run(`COPY FROM DATABASE ${source} TO ${target} (SCHEMA)`);
+        const tables = await conn.runAndReadAll(
+          "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? AND NOT internal",
+          [name]
+        );
+        await conn.run("BEGIN");
+        for (const [schema, table] of tables.getRows()) {
+          const qualifiedTable = `${quoteCatalogIdentifier(String(schema))}.${quoteCatalogIdentifier(String(table))}`;
+          await conn.run(`INSERT INTO ${target}.${qualifiedTable} SELECT * FROM ${source}.${qualifiedTable}`);
+        }
+        await conn.run("COMMIT");
+        await conn.run(`CHECKPOINT ${target}`);
+        await conn.run(`DETACH ${target}`);
+        await conn.run(`CHECKPOINT ${source}`);
+        fs.chmodSync(stagedPath, fs.statSync(metadataPath).mode & 0o777);
+        closeSource();
+        fs.renameSync(stagedPath, metadataPath);
+      } finally {
+        closeSource();
+        if (stagingDir) fs.rmSync(stagingDir, { recursive: true, force: true });
+        this.metadataInstance = await DuckDBInstance.create(metadataPath, lockedDuckDBOptions);
+        this.metadataConn = await this.metadataInstance.connect();
+        await this.metadataConn.run("SET lock_configuration = true");
+      }
+    });
+  }
+
   private async migrateMetadata(metadataPath: string) {
     if (!fs.existsSync(this.dbPath)) return;
     const instance = await DuckDBInstance.create(this.dbPath, {

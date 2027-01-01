@@ -1,8 +1,28 @@
-import { FairBIDatabase, escapeSqlLiteral } from "../db/duckdb";
+import { randomUUID } from "node:crypto";
+import { FairBIDatabase, escapeSqlLiteral, sanitizeIdentifier } from "../db/duckdb";
+import { HttpError } from "../httpError";
 import { BunQueryEngine } from "./bunQueryEngine";
-import { safeFetch } from "./safeFetch";
+import { outboundUrl, redactOutboundUrl, safeFetch } from "./safeFetch";
+import { SecretStorage } from "./secretStorage";
 import { VisualQueryEngine } from "./visualQueryEngine";
 import type { AlertOperator, DataAlert, QuerySchedule } from "@shared/types";
+
+type AlertRow = {
+  id: string;
+  name: string;
+  table_name: string;
+  field: string;
+  agg: DataAlert["agg"];
+  operator: AlertOperator;
+  threshold: number;
+  webhook_url: string | null;
+  enabled: boolean;
+  last_value: number | null;
+  last_status: DataAlert["lastStatus"];
+  last_checked_at: string | null;
+  last_triggered_at: string | null;
+  created_at: string;
+};
 
 function compareThreshold(val: number, op: AlertOperator, threshold: number): boolean {
   switch (op) {
@@ -22,6 +42,7 @@ function compareThreshold(val: number, op: AlertOperator, threshold: number): bo
 }
 
 export class AutomationEngine {
+  private readonly secrets = new SecretStorage();
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
 
@@ -30,6 +51,53 @@ export class AutomationEngine {
     private queryEngine: BunQueryEngine,
     private visualEngine: VisualQueryEngine
   ) {}
+
+  private webhookContext(id: string): string {
+    return `alert:${id}:webhook_url`;
+  }
+
+  private readWebhookUrl(row: Pick<AlertRow, "id" | "webhook_url">): string {
+    const stored = row.webhook_url ?? "";
+    if (!stored) return "";
+    return this.secrets.encrypted(stored)
+      ? this.secrets.open(stored, this.webhookContext(row.id))
+      : stored;
+  }
+
+  private formatAlert(row: AlertRow, webhookUrl: string): DataAlert {
+    return {
+      id: row.id,
+      name: row.name,
+      tableName: row.table_name,
+      field: row.field,
+      agg: row.agg,
+      operator: row.operator,
+      threshold: Number(row.threshold),
+      hasWebhookUrl: Boolean(webhookUrl || (row.webhook_url ?? "")),
+      webhookOrigin: webhookUrl ? redactOutboundUrl(webhookUrl) : null,
+      enabled: Boolean(row.enabled),
+      lastValue: row.last_value != null ? Number(row.last_value) : null,
+      lastStatus: row.last_status ?? "idle",
+      lastCheckedAt: row.last_checked_at,
+      lastTriggeredAt: row.last_triggered_at,
+      createdAt: row.created_at,
+    };
+  }
+
+  async migrateSecrets(): Promise<boolean> {
+    const rows = await this.db.metadataQuery<AlertRow>("SELECT * FROM _bi_alerts");
+    let migrated = false;
+    for (const row of rows) {
+      const raw = row.webhook_url ?? "";
+      if (!raw || this.secrets.encrypted(raw)) continue;
+      await this.db.metadataExec(
+        "UPDATE _bi_alerts SET webhook_url = ? WHERE id = ?",
+        [this.secrets.seal(raw, this.webhookContext(row.id)), row.id]
+      );
+      migrated = true;
+    }
+    return migrated;
+  }
 
   start(pollIntervalMs = 30_000): void {
     if (this.timer) return;
@@ -74,86 +142,136 @@ export class AutomationEngine {
   }
 
   async listAlerts(): Promise<DataAlert[]> {
-    const rows = await this.db.metadataQuery<{
-      id: string;
-      name: string;
-      table_name: string;
-      field: string;
-      agg: DataAlert["agg"];
-      operator: AlertOperator;
-      threshold: number;
-      webhook_url: string;
-      enabled: boolean;
-      last_value: number | null;
-      last_status: DataAlert["lastStatus"];
-      last_checked_at: string | null;
-      last_triggered_at: string | null;
-      created_at: string;
-    }>(`SELECT * FROM _bi_alerts ORDER BY created_at ASC`);
-
-    return rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      tableName: r.table_name,
-      field: r.field,
-      agg: r.agg,
-      operator: r.operator,
-      threshold: Number(r.threshold),
-      webhookUrl: r.webhook_url ?? "",
-      enabled: Boolean(r.enabled),
-      lastValue: r.last_value != null ? Number(r.last_value) : null,
-      lastStatus: r.last_status ?? "idle",
-      lastCheckedAt: r.last_checked_at,
-      lastTriggeredAt: r.last_triggered_at,
-      createdAt: r.created_at,
-    }));
+    const rows = await this.db.metadataQuery<AlertRow>(`SELECT * FROM _bi_alerts ORDER BY created_at ASC`);
+    return rows.map((row) => this.formatAlert(row, this.readWebhookUrl(row)));
   }
 
-  async evaluateAlert(alert: DataAlert): Promise<DataAlert> {
+  async createAlert(input: {
+    name: string;
+    tableName: string;
+    field: string;
+    agg: DataAlert["agg"];
+    operator: AlertOperator;
+    threshold: number;
+    webhookUrl?: string;
+  }): Promise<DataAlert> {
+    const webhookUrl = (input.webhookUrl ?? "").trim();
+    if (webhookUrl) outboundUrl(webhookUrl);
+    const id = `alt_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
+    const safeTable = sanitizeIdentifier(input.tableName);
+    const storedWebhook = webhookUrl ? this.secrets.seal(webhookUrl, this.webhookContext(id)) : "";
+    await this.db.metadataExec(
+      `INSERT INTO _bi_alerts (id, name, table_name, field, agg, operator, threshold, webhook_url, enabled, last_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'idle', ?)`,
+      [id, input.name, safeTable, input.field, input.agg || "sum", input.operator || "lt", Number(input.threshold), storedWebhook, now]
+    );
+    return this.evaluateAlertRow({
+      id,
+      name: input.name,
+      table_name: safeTable,
+      field: input.field,
+      agg: input.agg || "sum",
+      operator: input.operator || "lt",
+      threshold: Number(input.threshold),
+      webhook_url: storedWebhook,
+      enabled: true,
+      last_value: null,
+      last_status: "idle",
+      last_checked_at: null,
+      last_triggered_at: null,
+      created_at: now,
+    });
+  }
+
+  async updateAlert(
+    id: string,
+    input: {
+      name?: string;
+      operator?: AlertOperator;
+      threshold?: number;
+      enabled?: boolean;
+      webhookUrl?: string;
+    }
+  ): Promise<DataAlert> {
+    const existing = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [id]);
+    if (!existing) throw new HttpError(404, "Alert not found.");
+
+    let nextStoredWebhook = existing.webhook_url ?? "";
+    let nextDecryptedWebhook: string;
+    if (input.webhookUrl === undefined) {
+      nextDecryptedWebhook = this.readWebhookUrl(existing);
+    } else {
+      const trimmed = input.webhookUrl.trim();
+      if (!trimmed) {
+        nextStoredWebhook = "";
+        nextDecryptedWebhook = "";
+      } else {
+        outboundUrl(trimmed);
+        nextStoredWebhook = this.secrets.seal(trimmed, this.webhookContext(id));
+        nextDecryptedWebhook = trimmed;
+      }
+    }
+
+    const updated: AlertRow = {
+      ...existing,
+      name: input.name ?? existing.name,
+      operator: input.operator ?? existing.operator,
+      threshold: input.threshold ?? existing.threshold,
+      enabled: input.enabled ?? existing.enabled,
+      webhook_url: nextStoredWebhook,
+    };
+
+    await this.db.metadataExec(
+      "UPDATE _bi_alerts SET name = ?, operator = ?, threshold = ?, enabled = ?, webhook_url = ? WHERE id = ?",
+      [updated.name, updated.operator, Number(updated.threshold), Boolean(updated.enabled), nextStoredWebhook, id]
+    );
+    return this.formatAlert(updated, nextDecryptedWebhook);
+  }
+
+  private async evaluateAlertRow(row: AlertRow): Promise<DataAlert> {
+    const now = new Date().toISOString();
+    const webhookUrl = this.readWebhookUrl(row);
+    const alert = this.formatAlert(row, webhookUrl);
     try {
       const res = await this.visualEngine.runVisualQuery(
         {
-          id: `alert_eval_${alert.id}`,
+          id: `alert_eval_${row.id}`,
           pageId: "alert",
-          title: alert.name,
+          title: row.name,
           type: "kpi",
-          tableName: alert.tableName,
+          tableName: row.table_name,
           x: 0,
           y: 0,
           w: 3,
           h: 2,
-          yFields: [{ field: alert.field, agg: alert.agg }],
+          yFields: [{ field: row.field, agg: row.agg }],
         },
         []
       );
 
       const value = Number(res.rows[0]?.y_0 ?? 0);
-      const triggered = compareThreshold(value, alert.operator, alert.threshold);
+      const triggered = compareThreshold(value, row.operator, Number(row.threshold));
       const status: DataAlert["lastStatus"] = triggered ? "triggered" : "ok";
-      const triggeredAt = triggered ? now : alert.lastTriggeredAt;
+      const triggeredAt = triggered ? now : row.last_triggered_at;
 
-      await this.db.metadataExec(`
-        UPDATE _bi_alerts
-        SET last_value = ${value},
-            last_status = ${escapeSqlLiteral(status)},
-            last_checked_at = ${escapeSqlLiteral(now)},
-            last_triggered_at = ${escapeSqlLiteral(triggeredAt)}
-        WHERE id = ${escapeSqlLiteral(alert.id)}
-      `);
+      await this.db.metadataExec(
+        "UPDATE _bi_alerts SET last_value = ?, last_status = ?, last_checked_at = ?, last_triggered_at = ? WHERE id = ?",
+        [value, status, now, triggeredAt, row.id]
+      );
 
-      if (triggered && alert.webhookUrl && /^https?:\/\//i.test(alert.webhookUrl)) {
-        await safeFetch(alert.webhookUrl, {
+      if (triggered && webhookUrl && /^https?:\/\//i.test(webhookUrl)) {
+        await safeFetch(webhookUrl, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             source: "fair-bi",
-            alert: alert.name,
-            table: alert.tableName,
-            field: alert.field,
-            agg: alert.agg,
-            operator: alert.operator,
-            threshold: alert.threshold,
+            alert: row.name,
+            table: row.table_name,
+            field: row.field,
+            agg: row.agg,
+            operator: row.operator,
+            threshold: Number(row.threshold),
             value,
             triggeredAt: now,
           }),
@@ -170,24 +288,28 @@ export class AutomationEngine {
         lastTriggeredAt: triggeredAt,
       };
     } catch {
-      await this.db.metadataExec(`
-        UPDATE _bi_alerts
-        SET last_status = 'error',
-            last_checked_at = ${escapeSqlLiteral(now)}
-        WHERE id = ${escapeSqlLiteral(alert.id)}
-      `);
+      await this.db.metadataExec(
+        "UPDATE _bi_alerts SET last_status = 'error', last_checked_at = ? WHERE id = ?",
+        [now, row.id]
+      );
       return { ...alert, lastStatus: "error", lastCheckedAt: now };
     }
   }
 
+  async evaluateAlert(id: string): Promise<DataAlert> {
+    const row = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [id]);
+    if (!row) throw new HttpError(404, "Alert not found.");
+    return this.evaluateAlertRow(row);
+  }
+
   async evaluateAllAlerts(): Promise<DataAlert[]> {
-    const alerts = await this.listAlerts();
+    const rows = await this.db.metadataQuery<AlertRow>(`SELECT * FROM _bi_alerts ORDER BY created_at ASC`);
     const out: DataAlert[] = [];
-    for (const a of alerts) {
-      if (a.enabled) {
-        out.push(await this.evaluateAlert(a));
+    for (const row of rows) {
+      if (row.enabled) {
+        out.push(await this.evaluateAlertRow(row));
       } else {
-        out.push(a);
+        out.push(this.formatAlert(row, this.readWebhookUrl(row)));
       }
     }
     return out;

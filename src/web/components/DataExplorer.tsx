@@ -9,6 +9,7 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  Lock,
   Play,
   Plug,
   Plus,
@@ -484,6 +485,26 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                           → DuckDB table: <strong>{c.targetTable}</strong>
                           {c.lastRowCount != null && ` · ${c.lastRowCount.toLocaleString()} rows`}
                         </div>
+                        {(() => {
+                          const cfg = c.config ?? {};
+                          const origin =
+                            typeof cfg.url === "string"
+                              ? cfg.url
+                              : typeof cfg.endpoint === "string"
+                                ? cfg.endpoint
+                                : typeof cfg.s3Uri === "string"
+                                  ? cfg.s3Uri
+                                  : typeof cfg.connectionOrigin === "string"
+                                    ? cfg.connectionOrigin
+                                    : null;
+                          if (!origin && !cfg.hasSecret) return null;
+                          return (
+                            <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-[#F1F3EE] px-2 py-0.5 font-mono-code text-[10px] text-[#515D54]">
+                              <Lock className="h-2.5 w-2.5 shrink-0 text-[#3B7A57]" />
+                              <span className="truncate">{origin ? `${origin}/•••` : "Encrypted destination"}</span>
+                            </div>
+                          );
+                        })()}
                         {c.lastError && <div className="mt-1 text-[11px] text-[#B42318]">{c.lastError}</div>}
                       </div>
 

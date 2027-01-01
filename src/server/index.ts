@@ -16,11 +16,10 @@ import { seedDemoWorkspaceIfEmpty } from "./seed";
 import { AccessControl, canUseApi, hasWorkspaceAdmin, secureResponse, securityConfig, type Principal } from "./access";
 import { HttpError } from "./httpError";
 import { importRows, parseInput, requestJson, schemas } from "./schemas";
-import { outboundUrl } from "./engine/safeFetch";
 import { validateMeasure } from "./engine/measureExpression";
 import { csvCell } from "@shared/csv";
 import type {
-  Bookmark, DataAlert, DatasetTable, Measure, QueryRunLog,
+  Bookmark, DatasetTable, Measure, QueryRunLog,
   QuerySchedule, Relationship, Report, RlsRule, TsQuery,
 } from "@shared/types";
 
@@ -86,8 +85,12 @@ export async function createFairBIServer(options?: {
   const access = new AccessControl(config, security);
   const askData = new AskDataEngine(db, visualEngine);
   try {
-    await connectors.migrateSecrets();
+    const migratedConnectors = await connectors.migrateSecrets();
+    const migratedAlerts = await automation.migrateSecrets();
     await askData.migrateSecrets();
+    if (migratedConnectors || migratedAlerts) {
+      await db.compactMetadata();
+    }
     await security.revokeStaleEmbeds();
     await initializeMcpAudit(db);
     await db.metadataExec(
@@ -889,42 +892,7 @@ export async function createFairBIServer(options?: {
 
       if (pathname === "/api/alerts" && req.method === "POST") {
         const body = parseInput(schemas.alert, await requestJson(req));
-        if (body.webhookUrl) outboundUrl(body.webhookUrl);
-        const id = `alt_${crypto.randomUUID().slice(0, 8)}`;
-        const now = new Date().toISOString();
-        const safeTable = sanitizeIdentifier(body.tableName);
-        await db.metadataExec(`
-          INSERT INTO _bi_alerts (id, name, table_name, field, agg, operator, threshold, webhook_url, enabled, last_status, created_at)
-          VALUES (
-            ${escapeSqlLiteral(id)},
-            ${escapeSqlLiteral(body.name)},
-            ${escapeSqlLiteral(safeTable)},
-            ${escapeSqlLiteral(body.field)},
-            ${escapeSqlLiteral(body.agg || "sum")},
-            ${escapeSqlLiteral(body.operator || "lt")},
-            ${Number(body.threshold)},
-            ${escapeSqlLiteral(body.webhookUrl ?? "")},
-            TRUE,
-            'idle',
-            ${escapeSqlLiteral(now)}
-          )
-        `);
-        const evaluated = await automation.evaluateAlert({
-          id,
-          name: body.name,
-          tableName: safeTable,
-          field: body.field,
-          agg: body.agg || "sum",
-          operator: body.operator || "lt",
-          threshold: Number(body.threshold),
-          webhookUrl: body.webhookUrl ?? "",
-          enabled: true,
-          lastValue: null,
-          lastStatus: "idle",
-          lastCheckedAt: null,
-          lastTriggeredAt: null,
-          createdAt: now,
-        });
+        const evaluated = await automation.createAlert(body);
         return json({ alert: evaluated }, 201);
       }
 
@@ -933,9 +901,15 @@ export async function createFairBIServer(options?: {
         return json({ alerts });
       }
 
-      const altDelMatch = pathname.match(/^\/api\/alerts\/([a-zA-Z0-9_-]+)$/);
-      if (altDelMatch && req.method === "DELETE") {
-        await db.metadataExec(`DELETE FROM _bi_alerts WHERE id = ${escapeSqlLiteral(altDelMatch[1])}`);
+      const altIdMatch = pathname.match(/^\/api\/alerts\/([a-zA-Z0-9_-]+)$/);
+      if (altIdMatch && req.method === "PATCH") {
+        const body = parseInput(schemas.alertPatch, await requestJson(req));
+        const alert = await automation.updateAlert(altIdMatch[1], body);
+        return json({ alert });
+      }
+
+      if (altIdMatch && req.method === "DELETE") {
+        await db.metadataExec(`DELETE FROM _bi_alerts WHERE id = ?`, [altIdMatch[1]]);
         return json({ ok: true });
       }
 

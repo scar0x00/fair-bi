@@ -227,7 +227,8 @@ export interface DataAlert {
   agg: AggregationType;
   operator: AlertOperator;
   threshold: number;
-  webhookUrl: string;
+  hasWebhookUrl: boolean;
+  webhookOrigin: string | null;
   enabled: boolean;
   lastValue: number | null;
   lastStatus: "idle" | "ok" | "triggered" | "error";

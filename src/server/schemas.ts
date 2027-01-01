@@ -81,6 +81,8 @@ export const schemas = {
   schedulePatch: z.object({ intervalMinutes: z.number().int().min(1).max(525_600).optional(), enabled: z.boolean().optional() }),
   alert: z.object({ name, tableName: identifier, field: z.union([identifier, z.literal("*")]), agg: aggregate,
     operator: z.enum(["gt", "gte", "lt", "lte", "eq"]), threshold: z.number(), webhookUrl: url.optional() }),
+  alertPatch: z.object({ name: name.optional(), operator: z.enum(["gt", "gte", "lt", "lte", "eq"]).optional(),
+    threshold: z.number().optional(), enabled: z.boolean().optional(), webhookUrl: url.optional() }),
   createReport: z.object(reportFields).partial().extend({ id: key.optional() }),
   updateReport: z.object({ ...reportFields, createdAt: z.iso.datetime().optional(), replace: z.boolean().optional() }),
   visual: z.object({ visual, filters: filters.optional(), roleId: key.nullable().optional(), embedToken: z.null().optional() }),

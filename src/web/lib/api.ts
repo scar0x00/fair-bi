@@ -324,6 +324,20 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   evaluateAlerts: () => request<{ alerts: DataAlert[] }>("/api/alerts/evaluate", { method: "POST" }),
+  updateAlert: (
+    id: string,
+    payload: {
+      name?: string;
+      operator?: AlertOperator;
+      threshold?: number;
+      enabled?: boolean;
+      webhookUrl?: string;
+    }
+  ) =>
+    request<{ alert: DataAlert }>(`/api/alerts/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   deleteAlert: (id: string) =>
     request<{ ok: boolean }>(`/api/alerts/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
