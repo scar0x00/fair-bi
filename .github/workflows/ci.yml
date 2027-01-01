@@ -63,7 +63,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify no forbidden CSS motion patterns (transition: all / scale(0))
+      - name: "Verify no forbidden CSS motion patterns (transition-all / scale-0)"
         run: |
           if grep -rnE "transition:\s*all\b|transition-all\b" src/web; then
             echo "Error: Use explicit CSS transition properties instead of 'transition: all' / 'transition-all'."
