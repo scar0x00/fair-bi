@@ -22,7 +22,32 @@ type AlertRow = {
   last_checked_at: string | null;
   last_triggered_at: string | null;
   created_at: string;
+  revision: string | number | null;
+  instance_id: string;
 };
+
+type ActiveEvaluation = {
+  controller: AbortController;
+  expectedRevision: bigint;
+};
+
+type ActiveDispatch = {
+  controller: AbortController;
+  done: Promise<void>;
+  expectedRevision: bigint;
+};
+
+type AlertControl = {
+  generation: number;
+  deleting: number;
+  activeEvaluations: Set<ActiveEvaluation>;
+  activeDispatches: Set<ActiveDispatch>;
+};
+
+export interface AutomationEngineOptions {
+  fetch?: typeof safeFetch;
+  revocationWaitTimeoutMs?: number;
+}
 
 function compareThreshold(val: number, op: AlertOperator, threshold: number): boolean {
   switch (op) {
@@ -43,14 +68,67 @@ function compareThreshold(val: number, op: AlertOperator, threshold: number): bo
 
 export class AutomationEngine {
   private readonly secrets = new SecretStorage();
+  private readonly controls = new Map<string, AlertControl>();
+  private readonly dispatchFetch: typeof safeFetch;
+  private readonly revocationWaitTimeoutMs: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
+  private stopped = false;
 
   constructor(
     private db: FairBIDatabase,
     private queryEngine: BunQueryEngine,
-    private visualEngine: VisualQueryEngine
-  ) {}
+    private visualEngine: VisualQueryEngine,
+    options?: AutomationEngineOptions
+  ) {
+    this.dispatchFetch = options?.fetch ?? safeFetch;
+    this.revocationWaitTimeoutMs = options?.revocationWaitTimeoutMs ?? 10_000;
+  }
+
+  private getOrCreateControl(id: string): AlertControl {
+    let control = this.controls.get(id);
+    if (!control) {
+      control = {
+        generation: 0,
+        deleting: 0,
+        activeEvaluations: new Set(),
+        activeDispatches: new Set(),
+      };
+      this.controls.set(id, control);
+    }
+    return control;
+  }
+
+  private cleanupControlIfIdle(id: string): void {
+    const control = this.controls.get(id);
+    if (
+      control &&
+      control.deleting === 0 &&
+      control.activeEvaluations.size === 0 &&
+      control.activeDispatches.size === 0
+    ) {
+      this.controls.delete(id);
+    }
+  }
+
+  private async waitForDispatches(entries: Iterable<ActiveDispatch>): Promise<void> {
+    const pending = Array.from(entries, (entry) => entry.done);
+    if (pending.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new HttpError(503, "Alert change was saved, but webhook cancellation has not settled."));
+          }, this.revocationWaitTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   private webhookContext(id: string): string {
     return `alert:${id}:webhook_url`;
@@ -103,6 +181,7 @@ export class AutomationEngine {
   }
 
   start(pollIntervalMs = 30_000): void {
+    this.stopped = false;
     if (this.timer) return;
     this.timer = setInterval(() => {
       this.tick().catch(() => {
@@ -112,9 +191,19 @@ export class AutomationEngine {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    for (const control of this.controls.values()) {
+      control.generation += 1;
+      for (const entry of control.activeEvaluations) {
+        entry.controller.abort(new Error("Automation engine stopped."));
+      }
+      for (const entry of control.activeDispatches) {
+        entry.controller.abort(new Error("Automation engine stopped."));
+      }
     }
   }
 
@@ -161,15 +250,16 @@ export class AutomationEngine {
     const webhookUrl = (input.webhookUrl ?? "").trim();
     if (webhookUrl) outboundUrl(webhookUrl);
     const id = `alt_${randomUUID().slice(0, 8)}`;
+    const instanceId = randomUUID();
     const now = new Date().toISOString();
     const safeTable = sanitizeIdentifier(input.tableName);
     const storedWebhook = webhookUrl ? this.secrets.seal(webhookUrl, this.webhookContext(id)) : "";
     await this.db.metadataExec(
-      `INSERT INTO _bi_alerts (id, name, table_name, field, agg, operator, threshold, webhook_url, enabled, last_status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'idle', ?)`,
-      [id, input.name, safeTable, input.field, input.agg || "sum", input.operator || "lt", Number(input.threshold), storedWebhook, now]
+      `INSERT INTO _bi_alerts (id, name, table_name, field, agg, operator, threshold, webhook_url, enabled, last_status, created_at, instance_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'idle', ?, ?)`,
+      [id, input.name, safeTable, input.field, input.agg || "sum", input.operator || "lt", Number(input.threshold), storedWebhook, now, instanceId]
     );
-    return this.evaluateAlertRow({
+    const initialRow: AlertRow = {
       id,
       name: input.name,
       table_name: safeTable,
@@ -184,7 +274,11 @@ export class AutomationEngine {
       last_checked_at: null,
       last_triggered_at: null,
       created_at: now,
-    });
+      revision: 1,
+      instance_id: instanceId,
+    };
+    const evaluated = await this.evaluateAlertRow(initialRow);
+    return evaluated ?? this.formatAlert(initialRow, webhookUrl);
   }
 
   async updateAlert(
@@ -199,107 +293,322 @@ export class AutomationEngine {
   ): Promise<DataAlert> {
     const webhookUrl = input.webhookUrl?.trim();
     if (webhookUrl) outboundUrl(webhookUrl);
-    return this.db.metadataTransaction(async (tx) => {
-      const storedWebhook = webhookUrl ? this.secrets.seal(webhookUrl, this.webhookContext(id)) : webhookUrl ?? null;
-      const updated = await tx.one<AlertRow>(
-        `UPDATE _bi_alerts SET name = COALESCE(?, name), operator = COALESCE(?, operator),
-          threshold = COALESCE(?, threshold), enabled = COALESCE(?, enabled), webhook_url = COALESCE(?, webhook_url)
-         WHERE id = ? RETURNING *`,
-        [input.name ?? null, input.operator ?? null, input.threshold ?? null, input.enabled ?? null, storedWebhook, id]
+    const storedWebhook = webhookUrl ? this.secrets.seal(webhookUrl, this.webhookContext(id)) : webhookUrl ?? null;
+    const revokesDelivery =
+      input.enabled === false ||
+      input.webhookUrl !== undefined ||
+      input.operator !== undefined ||
+      input.threshold !== undefined;
+
+    const dispatchesToWait: ActiveDispatch[] = [];
+    const existingControl = revokesDelivery ? this.controls.get(id) : undefined;
+    if (existingControl) {
+      existingControl.generation += 1;
+      for (const entry of existingControl.activeEvaluations) {
+        entry.controller.abort(new Error("Alert configuration changed."));
+      }
+      for (const entry of existingControl.activeDispatches) {
+        entry.controller.abort(new Error("Alert configuration changed."));
+        dispatchesToWait.push(entry);
+      }
+    }
+
+    const updated = await this.db.metadataTransaction(async (tx) => {
+      const row = await tx.one<AlertRow>(
+        `UPDATE _bi_alerts
+         SET name = COALESCE(?, name),
+             operator = COALESCE(?, operator),
+             threshold = COALESCE(?, threshold),
+             enabled = COALESCE(?, enabled),
+             webhook_url = COALESCE(?, webhook_url),
+             revision = CASE WHEN ? THEN COALESCE(revision, 1) + 1 ELSE COALESCE(revision, 1) END
+         WHERE id = ?
+         RETURNING *`,
+        [
+          input.name ?? null,
+          input.operator ?? null,
+          input.threshold ?? null,
+          input.enabled ?? null,
+          storedWebhook,
+          revokesDelivery,
+          id,
+        ]
       );
-      if (!updated) throw new HttpError(404, "Alert not found.");
-      return this.formatAlert(updated, webhookUrl ?? this.readWebhookUrl(updated));
+      if (!row) throw new HttpError(404, "Alert not found.");
+
+      if (revokesDelivery) {
+        const updatedRevision = BigInt(row.revision ?? 1);
+        const control = this.controls.get(id);
+        if (control) {
+          control.generation += 1;
+          for (const entry of control.activeEvaluations) {
+            if (entry.expectedRevision < updatedRevision) {
+              entry.controller.abort(new Error("Alert configuration changed."));
+            }
+          }
+          for (const entry of control.activeDispatches) {
+            if (entry.expectedRevision < updatedRevision) {
+              entry.controller.abort(new Error("Alert configuration changed."));
+              if (!dispatchesToWait.includes(entry)) dispatchesToWait.push(entry);
+            }
+          }
+        }
+      }
+      return row;
     });
+
+    if (dispatchesToWait.length > 0) {
+      await this.waitForDispatches(dispatchesToWait);
+    }
+
+    return this.formatAlert(updated, webhookUrl ?? this.readWebhookUrl(updated));
   }
 
-  private async evaluateAlertRow(row: AlertRow): Promise<DataAlert> {
-    const now = new Date().toISOString();
-    const webhookUrl = this.readWebhookUrl(row);
-    const alert = this.formatAlert(row, webhookUrl);
+  async deleteAlert(id: string): Promise<void> {
+    const control = this.getOrCreateControl(id);
+    control.deleting += 1;
+    control.generation += 1;
+    for (const entry of control.activeEvaluations) {
+      entry.controller.abort(new Error("Alert deleted."));
+    }
+    for (const entry of control.activeDispatches) {
+      entry.controller.abort(new Error("Alert deleted."));
+    }
     try {
+      await this.db.metadataExec("DELETE FROM _bi_alerts WHERE id = ?", [id]);
+      await this.waitForDispatches(control.activeDispatches);
+    } finally {
+      control.deleting -= 1;
+      this.cleanupControlIfIdle(id);
+    }
+  }
+
+  private async resolveCurrentAlert(id: string, instanceId: string): Promise<DataAlert | null> {
+    if (this.stopped) return null;
+    const control = this.controls.get(id);
+    if (control && control.deleting > 0) return null;
+    const fresh = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [id]);
+    if (!fresh || fresh.instance_id !== instanceId) return null;
+    return this.formatAlert(fresh, this.readWebhookUrl(fresh));
+  }
+
+  private async evaluateAlertRow(row: AlertRow): Promise<DataAlert | null> {
+    if (this.stopped) return null;
+    const alertId = row.id;
+    const expectedRevision = BigInt(row.revision ?? 1);
+    const expectedStoredWebhook = row.webhook_url ?? "";
+    const instanceId = row.instance_id;
+
+    const control = this.getOrCreateControl(alertId);
+    if (control.deleting > 0) {
+      this.cleanupControlIfIdle(alertId);
+      return null;
+    }
+
+    const startGen = control.generation;
+    const controller = new AbortController();
+    const evalEntry: ActiveEvaluation = { controller, expectedRevision };
+    control.activeEvaluations.add(evalEntry);
+
+    const isCancelled = () =>
+      this.stopped ||
+      controller.signal.aborted ||
+      control.deleting > 0 ||
+      control.generation !== startGen;
+
+    const now = new Date().toISOString();
+    try {
+      const preCheck = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [alertId]);
+      if (isCancelled() || !preCheck) {
+        return await this.resolveCurrentAlert(alertId, instanceId);
+      }
+      if (preCheck.instance_id !== instanceId) return null;
+      if (
+        !preCheck.enabled ||
+        BigInt(preCheck.revision ?? 1) !== expectedRevision ||
+        (preCheck.webhook_url ?? "") !== expectedStoredWebhook
+      ) {
+        return this.formatAlert(preCheck, this.readWebhookUrl(preCheck));
+      }
+
       const res = await this.visualEngine.runVisualQuery(
         {
-          id: `alert_eval_${row.id}`,
+          id: `alert_eval_${alertId}`,
           pageId: "alert",
-          title: row.name,
+          title: preCheck.name,
           type: "kpi",
-          tableName: row.table_name,
+          tableName: preCheck.table_name,
           x: 0,
           y: 0,
           w: 3,
           h: 2,
-          yFields: [{ field: row.field, agg: row.agg }],
+          yFields: [{ field: preCheck.field, agg: preCheck.agg }],
         },
         []
       );
 
-      const value = Number(res.rows[0]?.y_0 ?? 0);
-      const triggered = compareThreshold(value, row.operator, Number(row.threshold));
-      const status: DataAlert["lastStatus"] = triggered ? "triggered" : "ok";
-      const triggeredAt = triggered ? now : row.last_triggered_at;
-
-      await this.db.metadataExec(
-        "UPDATE _bi_alerts SET last_value = ?, last_status = ?, last_checked_at = ?, last_triggered_at = ? WHERE id = ?",
-        [value, status, now, triggeredAt, row.id]
-      );
-
-      if (triggered && webhookUrl && /^https?:\/\//i.test(webhookUrl)) {
-        await safeFetch(webhookUrl, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            source: "fair-bi",
-            alert: row.name,
-            table: row.table_name,
-            field: row.field,
-            agg: row.agg,
-            operator: row.operator,
-            threshold: Number(row.threshold),
-            value,
-            triggeredAt: now,
-          }),
-        }, 64 * 1024).catch(() => {
-          // best-effort webhook delivery
-        });
+      if (isCancelled()) {
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
 
-      return {
-        ...alert,
-        lastValue: value,
-        lastStatus: status,
-        lastCheckedAt: now,
-        lastTriggeredAt: triggeredAt,
-      };
+      const value = Number(res.rows[0]?.y_0 ?? 0);
+
+      // Serialize pre-dispatch revalidation and status update against DELETE/PATCH.
+      const gate = await this.db.metadataTransaction(async (tx) => {
+        if (isCancelled()) return { status: "cancelled" as const };
+
+        const fresh = await tx.one<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [alertId]);
+        if (!fresh || fresh.instance_id !== instanceId) return { status: "deleted" as const };
+
+        if (
+          !fresh.enabled ||
+          BigInt(fresh.revision ?? 1) !== expectedRevision ||
+          (fresh.webhook_url ?? "") !== expectedStoredWebhook
+        ) {
+          return { status: "stale" as const, row: fresh };
+        }
+
+        const triggered = compareThreshold(value, fresh.operator, Number(fresh.threshold));
+        const status: DataAlert["lastStatus"] = triggered ? "triggered" : "ok";
+        const triggeredAt = triggered ? now : fresh.last_triggered_at;
+
+        const updated = await tx.one<AlertRow>(
+          `UPDATE _bi_alerts
+           SET last_value = ?, last_status = ?, last_checked_at = ?, last_triggered_at = ?
+           WHERE id = ?
+             AND enabled = TRUE
+             AND COALESCE(revision, 1) = ?
+             AND COALESCE(webhook_url, '') = ?
+             AND instance_id = ?
+           RETURNING *`,
+          [value, status, now, triggeredAt, alertId, expectedRevision, expectedStoredWebhook, instanceId]
+        );
+        if (!updated) return { status: "deleted" as const };
+
+        // Re-decrypt webhook destination only after metadata revalidation succeeds.
+        let dispatchUrl: string | null = null;
+        if (triggered && expectedStoredWebhook) {
+          const decrypted = this.readWebhookUrl(updated);
+          if (decrypted && /^https?:\/\//i.test(decrypted)) {
+            dispatchUrl = decrypted;
+          }
+        }
+
+        return { status: "ready" as const, row: updated, dispatchUrl };
+      });
+
+      // Synchronous check before registering and starting outbound dispatch (no await gap).
+      if (isCancelled()) {
+        return await this.resolveCurrentAlert(alertId, instanceId);
+      }
+      if (gate.status === "deleted") {
+        return null;
+      }
+      if (gate.status === "stale") {
+        return this.formatAlert(gate.row, this.readWebhookUrl(gate.row));
+      }
+      if (gate.status !== "ready") {
+        return await this.resolveCurrentAlert(alertId, instanceId);
+      }
+
+      if (gate.dispatchUrl) {
+        let resolveDispatch!: () => void;
+        const dispatchDone = new Promise<void>((resolve) => {
+          resolveDispatch = resolve;
+        });
+        const dispatchEntry: ActiveDispatch = {
+          controller,
+          done: dispatchDone,
+          expectedRevision,
+        };
+        control.activeDispatches.add(dispatchEntry);
+        try {
+          await this.dispatchFetch(
+            gate.dispatchUrl,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                source: "fair-bi",
+                alert: gate.row.name,
+                table: gate.row.table_name,
+                field: gate.row.field,
+                agg: gate.row.agg,
+                operator: gate.row.operator,
+                threshold: Number(gate.row.threshold),
+                value,
+                triggeredAt: now,
+              }),
+            },
+            64 * 1024
+          ).catch(() => {
+            // best-effort webhook delivery
+          });
+        } finally {
+          control.activeDispatches.delete(dispatchEntry);
+          resolveDispatch();
+        }
+      }
+
+      if (isCancelled()) {
+        return await this.resolveCurrentAlert(alertId, instanceId);
+      }
+
+      return this.formatAlert(gate.row, gate.dispatchUrl ?? this.readWebhookUrl(gate.row));
     } catch {
-      await this.db.metadataExec(
-        "UPDATE _bi_alerts SET last_status = 'error', last_checked_at = ? WHERE id = ?",
-        [now, row.id]
-      );
-      return { ...alert, lastStatus: "error", lastCheckedAt: now };
+      if (isCancelled()) {
+        return await this.resolveCurrentAlert(alertId, instanceId);
+      }
+      const updated = await this.db.metadataTransaction(async (tx) => {
+        if (isCancelled()) return null;
+        return tx.one<AlertRow>(
+          `UPDATE _bi_alerts
+           SET last_status = 'error', last_checked_at = ?
+           WHERE id = ?
+             AND enabled = TRUE
+             AND COALESCE(revision, 1) = ?
+             AND COALESCE(webhook_url, '') = ?
+             AND instance_id = ?
+           RETURNING *`,
+          [now, alertId, expectedRevision, expectedStoredWebhook, instanceId]
+        );
+      }).catch(() => null);
+      if (!updated) {
+        return await this.resolveCurrentAlert(alertId, instanceId);
+      }
+      return this.formatAlert(updated, this.readWebhookUrl(updated));
+    } finally {
+      control.activeEvaluations.delete(evalEntry);
+      this.cleanupControlIfIdle(alertId);
     }
   }
 
   async evaluateAlert(id: string): Promise<DataAlert> {
     const row = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [id]);
     if (!row) throw new HttpError(404, "Alert not found.");
-    return this.evaluateAlertRow(row);
+    if (!row.enabled) return this.formatAlert(row, this.readWebhookUrl(row));
+    const evaluated = await this.evaluateAlertRow(row);
+    if (!evaluated) throw new HttpError(404, "Alert not found.");
+    return evaluated;
   }
 
   async evaluateAllAlerts(): Promise<DataAlert[]> {
+    if (this.stopped) return [];
     const rows = await this.db.metadataQuery<AlertRow>(`SELECT * FROM _bi_alerts ORDER BY created_at ASC`);
-    const out: DataAlert[] = [];
-    for (const row of rows) {
-      if (row.enabled) {
-        out.push(await this.evaluateAlertRow(row));
-      } else {
-        out.push(this.formatAlert(row, this.readWebhookUrl(row)));
-      }
-    }
-    return out;
+    const settled = await Promise.all(
+      rows.map(async (row) => {
+        if (!row.enabled) {
+          return this.formatAlert(row, this.readWebhookUrl(row));
+        }
+        return this.evaluateAlertRow(row);
+      })
+    );
+    return settled.filter((alert): alert is DataAlert => alert !== null);
   }
 
   async tick(): Promise<void> {
-    if (this.ticking) return;
+    if (this.ticking || this.stopped) return;
     this.ticking = true;
     try {
       const schedules = await this.listSchedules();
@@ -307,6 +616,7 @@ export class AutomationEngine {
       let ranAny = false;
 
       for (const sch of schedules) {
+        if (this.stopped) return;
         if (!sch.enabled) continue;
         const dueMs = sch.nextRunAt ? Date.parse(sch.nextRunAt) : 0;
         if (dueMs > nowMs) continue;
@@ -349,7 +659,7 @@ export class AutomationEngine {
         ranAny = true;
       }
 
-      if (ranAny) {
+      if (ranAny && !this.stopped) {
         await this.evaluateAllAlerts();
       }
     } finally {

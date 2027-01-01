@@ -906,7 +906,7 @@ export async function createFairBIServer(options?: {
       }
 
       if (altIdMatch && req.method === "DELETE") {
-        await db.metadataExec(`DELETE FROM _bi_alerts WHERE id = ?`, [altIdMatch[1]]);
+        await automation.deleteAlert(altIdMatch[1]);
         return json({ ok: true });
       }
 
