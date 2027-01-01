@@ -547,6 +547,8 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
       app = await createFairBIServer({ dbPath, port: 0, seed: false, startScheduler: false });
       expect(await app.db.queryOne("SELECT count(*)::INTEGER AS count FROM metrics")).toEqual({ count: 50000 });
       expect((await app.automation.listAlerts())[0].webhookOrigin).toBe("https://hooks.example.test");
+      expect(await app.db.metadataOne("SELECT revision::INTEGER AS revision, instance_id FROM _bi_alerts WHERE id = 'alt_old'"))
+        .toEqual({ revision: 1, instance_id: expect.any(String) });
       app.stop();
       app = undefined;
 
@@ -584,7 +586,7 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
         id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, table_name VARCHAR NOT NULL, field VARCHAR NOT NULL,
         agg VARCHAR NOT NULL, operator VARCHAR NOT NULL, threshold DOUBLE NOT NULL, webhook_url VARCHAR DEFAULT '',
         enabled BOOLEAN DEFAULT TRUE, last_value DOUBLE, last_status VARCHAR DEFAULT 'idle',
-        last_checked_at VARCHAR, last_triggered_at VARCHAR, created_at VARCHAR NOT NULL
+        last_checked_at VARCHAR, last_triggered_at VARCHAR, created_at VARCHAR NOT NULL, revision BIGINT
       );
       CREATE TABLE _bi_settings (key VARCHAR PRIMARY KEY, value_json VARCHAR NOT NULL, updated_at VARCHAR NOT NULL);
       CREATE TABLE _bi_mcp_logs (
@@ -599,7 +601,7 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
       INSERT INTO _bi_alerts VALUES (
         'alt_legacy_1', 'Legacy Alert', 'sales_enriched', 'revenue', 'sum', 'gt', 100,
         'https://hooks.slack.com/services/T0/B0/${legacyAlertSecret}?sig=${legacyAlertQuery}',
-        TRUE, NULL, 'idle', NULL, NULL, '2026-01-01T00:00:00.000Z'
+        TRUE, NULL, 'idle', NULL, NULL, '2026-01-01T00:00:00.000Z', NULL
       );
       INSERT INTO _bi_settings VALUES ('keep_me', '{"ok":true}', '2026-01-01T00:00:00.000Z');
       CREATE SCHEMA extra;
@@ -660,10 +662,12 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
       expect(connRow?.config_json.startsWith("enc:v1:")).toBe(true);
       expect(connRow?.last_error).toBe("Connector sync failed.");
 
-      const alertRow = await app.db.metadataOne<{ webhook_url: string }>(
-        "SELECT webhook_url FROM _bi_alerts WHERE id = 'alt_legacy_1'"
+      const alertRow = await app.db.metadataOne<{ webhook_url: string; revision: number; instance_id: string }>(
+        "SELECT webhook_url, revision::INTEGER AS revision, instance_id FROM _bi_alerts WHERE id = 'alt_legacy_1'"
       );
       expect(alertRow?.webhook_url.startsWith("enc:v1:")).toBe(true);
+      expect(alertRow?.revision).toBe(1);
+      expect(alertRow?.instance_id).toEqual(expect.any(String));
 
       // Non-connector/alert tables are preserved
       const kept = await app.db.metadataOne<{ value_json: string }>(
@@ -707,11 +711,11 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
       const connRow2 = await app.db.metadataOne<{ config_json: string }>(
         "SELECT config_json FROM _bi_connectors WHERE id = 'con_legacy_1'"
       );
-      const alertRow2 = await app.db.metadataOne<{ webhook_url: string }>(
-        "SELECT webhook_url FROM _bi_alerts WHERE id = 'alt_legacy_1'"
+      const alertRow2 = await app.db.metadataOne(
+        "SELECT webhook_url, revision::INTEGER AS revision, instance_id FROM _bi_alerts WHERE id = 'alt_legacy_1'"
       );
       expect(connRow2?.config_json).toBe(firstConnCipher);
-      expect(alertRow2?.webhook_url).toBe(firstAlertCipher);
+      expect(alertRow2).toEqual({ webhook_url: firstAlertCipher, revision: 1, instance_id: alertRow?.instance_id });
 
       // Stdio upgrades its own legacy webhook rows before answering MCP requests.
       const stdioSecret = "STDIO_LEGACY_WEBHOOK_SECRET";

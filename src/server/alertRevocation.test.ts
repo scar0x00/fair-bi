@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import type { LookupAddress, LookupOptions } from "node:dns";
+import dns from "node:dns/promises";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { FairBIDatabase } from "./db/duckdb";
@@ -40,14 +44,17 @@ describe("safeFetch abort propagation", () => {
   let slowServer: ReturnType<typeof Bun.serve>;
   let slowOrigin: string;
   let restoreEnv: () => void;
-  let hits = 0;
+  const requestedPaths: string[] = [];
+  const inFlightArrival = deferred();
 
   beforeAll(() => {
     slowServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch(req) {
-        hits += 1;
+        const pathname = new URL(req.url).pathname;
+        requestedPaths.push(pathname);
+        if (pathname.startsWith("/hooks/in-flight/")) inFlightArrival.resolve();
         return new Promise<Response>((resolve) => {
           const timer = setTimeout(() => resolve(new Response("too late")), 30_000);
           req.signal.addEventListener("abort", () => {
@@ -70,27 +77,91 @@ describe("safeFetch abort propagation", () => {
     const secret = "SAFEFETCH_ABORT_SECRET_TOKEN";
     const preAborted = new AbortController();
     preAborted.abort(new Error("cancelled before start"));
-    const hitsBefore = hits;
+    const preAbortedPath = `/hooks/pre-aborted/${secret}`;
 
-    const preErr = await safeFetch(`${slowOrigin}/hooks/${secret}?sig=123`, {
+    const preErr = await safeFetch(`${slowOrigin}${preAbortedPath}?sig=123`, {
       method: "POST",
       body: "{}",
       signal: preAborted.signal,
     }).then(() => null, (err: Error) => err.message);
     expect(preErr).toBe("Outbound request aborted.");
     expect(preErr).not.toContain(secret);
-    expect(hits).toBe(hitsBefore);
+    expect(requestedPaths).not.toContain(preAbortedPath);
 
     const controller = new AbortController();
-    const inFlight = safeFetch(`${slowOrigin}/hooks/${secret}?sig=123`, {
+    const inFlight = safeFetch(`${slowOrigin}/hooks/in-flight/${secret}?sig=123`, {
       method: "POST",
       body: "{}",
       signal: controller.signal,
-    });
-    setTimeout(() => controller.abort(new Error("alert deleted")), 25);
-    const abortErr = await inFlight.then(() => null, (err: Error) => err.message);
+    }).then(() => null, (err: Error) => err.message);
+    await inFlightArrival.promise;
+    controller.abort(new Error("alert deleted"));
+    const abortErr = await inFlight;
     expect(abortErr).toBe("Outbound request aborted.");
     expect(abortErr).not.toContain(secret);
+  });
+
+  test("cancels during DNS lookup without connecting after the lookup eventually returns", async () => {
+    const origin = `http://localhost:${slowServer.port}`;
+    const resetEnv = withEnv({ FAIR_BI_OUTBOUND_PRIVATE_ORIGINS: origin });
+    const started = deferred();
+    const lookupResult = deferred<LookupAddress[]>();
+    const lookup = spyOn(dns, "lookup").mockImplementation(((
+      hostname: string,
+      options?: LookupOptions | number
+    ): Promise<LookupAddress | LookupAddress[]> => {
+      expect(hostname).toBe("localhost");
+      expect(options).toEqual({ all: true });
+      started.resolve();
+      return lookupResult.promise;
+    }) as typeof dns.lookup);
+    const controller = new AbortController();
+    try {
+      const request = safeFetch(`${origin}/hooks/dns`, { signal: controller.signal }).catch((error: unknown) => error);
+      await started.promise;
+      controller.abort(new Error("secret cancellation reason"));
+      expect(await request).toMatchObject({ message: "Outbound request aborted." });
+      lookupResult.resolve([{ address: "127.0.0.1", family: 4 }]);
+      await lookupResult.promise;
+      await Bun.sleep(25);
+      expect(requestedPaths).not.toContain("/hooks/dns");
+    } finally {
+      controller.abort();
+      lookupResult.resolve([]);
+      lookup.mockRestore();
+      resetEnv();
+    }
+  });
+
+  test("closes the connection when cancelled during a stalled TLS handshake", async () => {
+    const listener = createServer();
+    listener.listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const origin = `https://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+    const resetEnv = withEnv({ FAIR_BI_OUTBOUND_PRIVATE_ORIGINS: origin });
+    const controller = new AbortController();
+    let peer: Socket | undefined;
+    try {
+      const connected = once(listener, "connection");
+      const request = safeFetch(`${origin}/hooks/tls`, {
+        method: "POST",
+        body: "{}",
+        signal: controller.signal,
+      }).catch((error: unknown) => error);
+      const [socket] = await connected as [Socket];
+      peer = socket;
+      const closed = once(socket, "close");
+      // A raw TCP peer can receive the TLS ClientHello without finishing the handshake.
+      await once(socket, "data");
+      controller.abort();
+      expect(await request).toMatchObject({ message: "Outbound request aborted." });
+      await closed;
+    } finally {
+      controller.abort();
+      peer?.destroy();
+      listener.close();
+      resetEnv();
+    }
   });
 });
 
@@ -335,6 +406,45 @@ describe("Alert deletion and revocation before queued or in-flight webhook deliv
       expect(await app.db.metadataOne("SELECT id FROM _bi_alerts WHERE id = ?", [alert.id])).toBeNull();
     } finally {
       routeHandlers.delete(hookPath);
+    }
+  });
+
+  test("reports unsettled revocation when a delivery ignores abort past the settlement deadline", async () => {
+    const started = deferred<AbortSignal | undefined>();
+    const release = deferred();
+    const automation = new AutomationEngine(app.db, app.queryEngine, app.visualEngine, {
+      fetch: async (_url, init) => {
+        started.resolve(init?.signal);
+        await release.promise;
+        return new Response("done");
+      },
+      revocationWaitTimeoutMs: 25,
+    });
+    const alert = await automation.createAlert({
+      name: "Stalled webhook",
+      tableName: "revocation_metrics",
+      field: "revenue",
+      agg: "sum",
+      operator: "gt",
+      threshold: 200,
+      webhookUrl: `${webhookOrigin}/hooks/stalled`,
+    });
+    await automation.updateAlert(alert.id, { threshold: 50 });
+    const evaluation = automation.evaluateAlert(alert.id).catch((error: unknown) => error);
+    try {
+      const signal = await started.promise;
+      await expect(automation.deleteAlert(alert.id)).rejects.toMatchObject({
+        status: 503,
+        message: "Alert change was saved, but webhook cancellation has not settled.",
+      });
+      expect(signal?.aborted).toBe(true);
+      expect(await app.db.metadataOne("SELECT id FROM _bi_alerts WHERE id = ?", [alert.id])).toBeNull();
+      release.resolve();
+      expect(await evaluation).toMatchObject({ status: 404 });
+      await automation.deleteAlert(alert.id);
+    } finally {
+      release.resolve();
+      automation.stop();
     }
   });
 
@@ -901,6 +1011,48 @@ describe("Alert deletion and revocation before queued or in-flight webhook deliv
     }
     expect(receivedPaths.filter((p) => p === createPath).length).toBe(createHitsBefore);
     expect(await app.db.metadataOne("SELECT id FROM _bi_alerts WHERE id = ?", [createdId])).toBeNull();
+  });
+
+  test.each([false, true])("keeps a replacement alert safe from an old evaluation (query fails: %s)", async (queryFails) => {
+    const hookPath = `/hooks/replacement-${queryFails}`;
+    const alert = await createTriggeringAlert("Original alert", hookPath, 200);
+    const snapshot = await app.db.metadataOne<{ created_at: string; webhook_url: string; revision: string }>(
+      "SELECT created_at, webhook_url, revision FROM _bi_alerts WHERE id = ?",
+      [alert.id]
+    );
+    const entered = deferred();
+    const release = deferred();
+    const runQuery = app.visualEngine.runVisualQuery.bind(app.visualEngine);
+    const query = spyOn(app.visualEngine, "runVisualQuery").mockImplementation(async (visual, filters, rules) => {
+      if (visual.id === `alert_eval_${alert.id}`) {
+        entered.resolve();
+        await release.promise;
+        if (queryFails) throw new Error("Query failed after replacement");
+      }
+      return runQuery(visual, filters, rules);
+    });
+    const evaluation = app.automation.evaluateAlert(alert.id).catch((error: unknown) => error);
+    try {
+      await entered.promise;
+      // Simulate a replacement from restored metadata that preserves the old ID, timestamp, revision and ciphertext.
+      await app.db.metadataTransaction(async (tx) => {
+        await tx.exec("DELETE FROM _bi_alerts WHERE id = ?", [alert.id]);
+        await tx.exec(
+          `INSERT INTO _bi_alerts (id, name, table_name, field, agg, operator, threshold, webhook_url, created_at, revision)
+           VALUES (?, 'Replacement alert', 'revocation_metrics', 'revenue', 'sum', 'gt', 50, ?, ?, ?)`,
+          [alert.id, snapshot!.webhook_url, snapshot!.created_at, snapshot!.revision]
+        );
+      });
+      release.resolve();
+      expect(await evaluation).toMatchObject({ status: 404 });
+      expect(receivedPaths).not.toContain(hookPath);
+      expect(await app.db.metadataOne("SELECT last_status, last_checked_at FROM _bi_alerts WHERE id = ?", [alert.id]))
+        .toEqual({ last_status: "idle", last_checked_at: null });
+    } finally {
+      release.resolve();
+      query.mockRestore();
+      await app.automation.deleteAlert(alert.id);
+    }
   });
 
   test("handles deleting nonexistent alerts idempotently and enforces auth and origin on DELETE", async () => {

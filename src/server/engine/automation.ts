@@ -22,20 +22,19 @@ type AlertRow = {
   last_checked_at: string | null;
   last_triggered_at: string | null;
   created_at: string;
-  revision?: number | bigint | null;
+  revision: string | number | null;
+  instance_id: string;
 };
 
 type ActiveEvaluation = {
   controller: AbortController;
-  expectedRevision: number;
-  generation: number;
+  expectedRevision: bigint;
 };
 
 type ActiveDispatch = {
   controller: AbortController;
   done: Promise<void>;
-  expectedRevision: number;
-  generation: number;
+  expectedRevision: bigint;
 };
 
 type AlertControl = {
@@ -119,8 +118,10 @@ export class AutomationEngine {
     try {
       await Promise.race([
         Promise.allSettled(pending),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, this.revocationWaitTimeoutMs);
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new HttpError(503, "Alert change was saved, but webhook cancellation has not settled."));
+          }, this.revocationWaitTimeoutMs);
           timer.unref?.();
         }),
       ]);
@@ -249,13 +250,14 @@ export class AutomationEngine {
     const webhookUrl = (input.webhookUrl ?? "").trim();
     if (webhookUrl) outboundUrl(webhookUrl);
     const id = `alt_${randomUUID().slice(0, 8)}`;
+    const instanceId = randomUUID();
     const now = new Date().toISOString();
     const safeTable = sanitizeIdentifier(input.tableName);
     const storedWebhook = webhookUrl ? this.secrets.seal(webhookUrl, this.webhookContext(id)) : "";
     await this.db.metadataExec(
-      `INSERT INTO _bi_alerts (id, name, table_name, field, agg, operator, threshold, webhook_url, enabled, last_status, created_at, revision)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'idle', ?, 1)`,
-      [id, input.name, safeTable, input.field, input.agg || "sum", input.operator || "lt", Number(input.threshold), storedWebhook, now]
+      `INSERT INTO _bi_alerts (id, name, table_name, field, agg, operator, threshold, webhook_url, enabled, last_status, created_at, instance_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'idle', ?, ?)`,
+      [id, input.name, safeTable, input.field, input.agg || "sum", input.operator || "lt", Number(input.threshold), storedWebhook, now, instanceId]
     );
     const initialRow: AlertRow = {
       id,
@@ -273,6 +275,7 @@ export class AutomationEngine {
       last_triggered_at: null,
       created_at: now,
       revision: 1,
+      instance_id: instanceId,
     };
     const evaluated = await this.evaluateAlertRow(initialRow);
     return evaluated ?? this.formatAlert(initialRow, webhookUrl);
@@ -334,7 +337,7 @@ export class AutomationEngine {
       if (!row) throw new HttpError(404, "Alert not found.");
 
       if (revokesDelivery) {
-        const updatedRevision = Number(row.revision ?? 1);
+        const updatedRevision = BigInt(row.revision ?? 1);
         const control = this.controls.get(id);
         if (control) {
           control.generation += 1;
@@ -380,21 +383,21 @@ export class AutomationEngine {
     }
   }
 
-  private async resolveCurrentAlert(id: string): Promise<DataAlert | null> {
+  private async resolveCurrentAlert(id: string, instanceId: string): Promise<DataAlert | null> {
     if (this.stopped) return null;
     const control = this.controls.get(id);
     if (control && control.deleting > 0) return null;
     const fresh = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [id]);
-    if (!fresh) return null;
+    if (!fresh || fresh.instance_id !== instanceId) return null;
     return this.formatAlert(fresh, this.readWebhookUrl(fresh));
   }
 
   private async evaluateAlertRow(row: AlertRow): Promise<DataAlert | null> {
     if (this.stopped) return null;
     const alertId = row.id;
-    const expectedRevision = Number(row.revision ?? 1);
+    const expectedRevision = BigInt(row.revision ?? 1);
     const expectedStoredWebhook = row.webhook_url ?? "";
-    const expectedCreatedAt = row.created_at;
+    const instanceId = row.instance_id;
 
     const control = this.getOrCreateControl(alertId);
     if (control.deleting > 0) {
@@ -404,7 +407,7 @@ export class AutomationEngine {
 
     const startGen = control.generation;
     const controller = new AbortController();
-    const evalEntry: ActiveEvaluation = { controller, expectedRevision, generation: startGen };
+    const evalEntry: ActiveEvaluation = { controller, expectedRevision };
     control.activeEvaluations.add(evalEntry);
 
     const isCancelled = () =>
@@ -417,13 +420,13 @@ export class AutomationEngine {
     try {
       const preCheck = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [alertId]);
       if (isCancelled() || !preCheck) {
-        return await this.resolveCurrentAlert(alertId);
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
+      if (preCheck.instance_id !== instanceId) return null;
       if (
         !preCheck.enabled ||
-        Number(preCheck.revision ?? 1) !== expectedRevision ||
-        (preCheck.webhook_url ?? "") !== expectedStoredWebhook ||
-        preCheck.created_at !== expectedCreatedAt
+        BigInt(preCheck.revision ?? 1) !== expectedRevision ||
+        (preCheck.webhook_url ?? "") !== expectedStoredWebhook
       ) {
         return this.formatAlert(preCheck, this.readWebhookUrl(preCheck));
       }
@@ -445,7 +448,7 @@ export class AutomationEngine {
       );
 
       if (isCancelled()) {
-        return await this.resolveCurrentAlert(alertId);
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
 
       const value = Number(res.rows[0]?.y_0 ?? 0);
@@ -455,13 +458,12 @@ export class AutomationEngine {
         if (isCancelled()) return { status: "cancelled" as const };
 
         const fresh = await tx.one<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [alertId]);
-        if (!fresh) return { status: "deleted" as const };
+        if (!fresh || fresh.instance_id !== instanceId) return { status: "deleted" as const };
 
         if (
           !fresh.enabled ||
-          Number(fresh.revision ?? 1) !== expectedRevision ||
-          (fresh.webhook_url ?? "") !== expectedStoredWebhook ||
-          fresh.created_at !== expectedCreatedAt
+          BigInt(fresh.revision ?? 1) !== expectedRevision ||
+          (fresh.webhook_url ?? "") !== expectedStoredWebhook
         ) {
           return { status: "stale" as const, row: fresh };
         }
@@ -477,9 +479,9 @@ export class AutomationEngine {
              AND enabled = TRUE
              AND COALESCE(revision, 1) = ?
              AND COALESCE(webhook_url, '') = ?
-             AND created_at = ?
+             AND instance_id = ?
            RETURNING *`,
-          [value, status, now, triggeredAt, alertId, expectedRevision, expectedStoredWebhook, expectedCreatedAt]
+          [value, status, now, triggeredAt, alertId, expectedRevision, expectedStoredWebhook, instanceId]
         );
         if (!updated) return { status: "deleted" as const };
 
@@ -497,7 +499,7 @@ export class AutomationEngine {
 
       // Synchronous check before registering and starting outbound dispatch (no await gap).
       if (isCancelled()) {
-        return await this.resolveCurrentAlert(alertId);
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
       if (gate.status === "deleted") {
         return null;
@@ -506,7 +508,7 @@ export class AutomationEngine {
         return this.formatAlert(gate.row, this.readWebhookUrl(gate.row));
       }
       if (gate.status !== "ready") {
-        return await this.resolveCurrentAlert(alertId);
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
 
       if (gate.dispatchUrl) {
@@ -518,7 +520,6 @@ export class AutomationEngine {
           controller,
           done: dispatchDone,
           expectedRevision,
-          generation: startGen,
         };
         control.activeDispatches.add(dispatchEntry);
         try {
@@ -551,13 +552,13 @@ export class AutomationEngine {
       }
 
       if (isCancelled()) {
-        return await this.resolveCurrentAlert(alertId);
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
 
       return this.formatAlert(gate.row, gate.dispatchUrl ?? this.readWebhookUrl(gate.row));
     } catch {
       if (isCancelled()) {
-        return await this.resolveCurrentAlert(alertId);
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
       const updated = await this.db.metadataTransaction(async (tx) => {
         if (isCancelled()) return null;
@@ -568,13 +569,13 @@ export class AutomationEngine {
              AND enabled = TRUE
              AND COALESCE(revision, 1) = ?
              AND COALESCE(webhook_url, '') = ?
-             AND created_at = ?
+             AND instance_id = ?
            RETURNING *`,
-          [now, alertId, expectedRevision, expectedStoredWebhook, expectedCreatedAt]
+          [now, alertId, expectedRevision, expectedStoredWebhook, instanceId]
         );
       }).catch(() => null);
       if (!updated) {
-        return await this.resolveCurrentAlert(alertId);
+        return await this.resolveCurrentAlert(alertId, instanceId);
       }
       return this.formatAlert(updated, this.readWebhookUrl(updated));
     } finally {
