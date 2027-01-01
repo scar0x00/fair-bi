@@ -496,7 +496,7 @@ export function VisualCard({
             ref={chartRef}
             option={chartOption}
             onItemClick={(val) => {
-              if (!editMode && visual.xField) {
+              if (!editMode && visual.xField && visual.type !== "kpi" && visual.type !== "gauge") {
                 onCrossFilter(visual.tableName, visual.xField, val, visual.id);
               }
             }}

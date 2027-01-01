@@ -27,6 +27,12 @@ import type {
   VisualPalette,
   VisualType,
 } from "@shared/types";
+import {
+  applyDatasetChange,
+  applyVisualTypeChange,
+  isScalarVisualType,
+  supportsLegendField,
+} from "./visualInspectorState";
 
 interface VisualInspectorProps {
   visual: VisualConfig;
@@ -108,7 +114,7 @@ export function VisualInspector({ visual, datasets, measures, onChange, onClose 
                   key={vt.type}
                   type="button"
                   title={vt.label}
-                  onClick={() => patch({ type: vt.type })}
+                  onClick={() => onChange(applyVisualTypeChange(visual, vt.type))}
                   className={`flex flex-col items-center justify-center gap-1 rounded-xl border px-1 py-2 text-[10px] font-medium transition-colors ${
                     active
                       ? "border-[#111813] bg-[#111813] text-white"
@@ -149,18 +155,7 @@ export function VisualInspector({ visual, datasets, measures, onChange, onClose 
           <label className="mb-1 block text-[11px] font-semibold text-[#515D54]">DuckDB Table / Query Output</label>
           <select
             value={visual.tableName}
-            onChange={(e) => {
-              const nextTable = e.target.value;
-              const nextDs = datasets.find((d) => d.name === nextTable);
-              const firstStr = nextDs?.columns.find((c) => /VARCHAR|DATE/i.test(c.type))?.name ?? nextDs?.columns[0]?.name;
-              const firstNum = nextDs?.columns.find((c) => /DOUBLE|INT|BIGINT|DECIMAL/i.test(c.type))?.name ?? nextDs?.columns[0]?.name;
-              patch({
-                tableName: nextTable,
-                xField: firstStr,
-                yFields: firstNum ? [{ field: firstNum, agg: "sum", format: visual.numberFormat }] : [],
-                legendField: undefined,
-              });
-            }}
+            onChange={(e) => onChange(applyDatasetChange(visual, e.target.value, datasets))}
             className="w-full rounded-lg border border-[#E4E8E0] bg-[#F8F9F7] px-3 py-1.5 text-[12px] font-medium text-[#111813]"
           >
             {datasets.map((d) => (
@@ -172,7 +167,7 @@ export function VisualInspector({ visual, datasets, measures, onChange, onClose 
         </div>
 
         {/* X Axis / Category */}
-        {visual.type !== "kpi" && visual.type !== "gauge" && (
+        {!isScalarVisualType(visual.type) && (
           <div>
             <label className="mb-1 block text-[11px] font-semibold text-[#515D54]">
               {visual.type === "table" ? "Default Sort Column" : "X-Axis / Category"}
@@ -197,7 +192,7 @@ export function VisualInspector({ visual, datasets, measures, onChange, onClose 
           <div>
             <div className="mb-1.5 flex items-center justify-between">
               <label className="text-[11px] font-semibold text-[#515D54]">Values / Metrics</label>
-              {visual.type !== "kpi" && visual.type !== "gauge" && (
+              {!isScalarVisualType(visual.type) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -291,7 +286,7 @@ export function VisualInspector({ visual, datasets, measures, onChange, onClose 
         )}
 
         {/* Legend / Split By */}
-        {["line", "area", "column", "bar", "stacked_bar", "scatter", "heatmap"].includes(visual.type) && (
+        {supportsLegendField(visual.type) && (
           <div>
             <label className="mb-1 block text-[11px] font-semibold text-[#515D54]">
               {visual.type === "heatmap" ? "Y-Axis Dimension" : "Legend / Split By"}

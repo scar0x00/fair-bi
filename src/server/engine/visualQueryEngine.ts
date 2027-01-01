@@ -264,12 +264,14 @@ export class VisualQueryEngine {
       (yf) => yf.agg === "measure" && measures.get(yf.field)?.kind === "ts"
     );
 
+    const isScalarVisual = visual.type === "kpi" || visual.type === "gauge";
+
     if (usesTsMeasure) {
       if (visual.yFields.some((field) => field.agg === "measure" && measures.get(field.field)?.kind === "duckdb")) {
         throw new HttpError(400, "Use one measure language per visual.");
       }
       const rawRows = await this.db.query(`SELECT * FROM ${qTable} ${whereSql}`);
-      const groupKeys = [visual.xField, visual.legendField].filter(Boolean) as string[];
+      const groupKeys = isScalarVisual ? [] : ([visual.xField, visual.legendField].filter(Boolean) as string[]);
       const buckets = new Map<string, { meta: Record<string, unknown>; items: Record<string, unknown>[] }>();
 
       if (groupKeys.length === 0) {
@@ -292,10 +294,10 @@ export class VisualQueryEngine {
       const outRows: Record<string, unknown>[] = [];
       for (const { meta, items } of buckets.values()) {
         const rec: Record<string, unknown> = {};
-        if (visual.xField && visual.type !== "kpi" && visual.type !== "gauge") {
+        if (!isScalarVisual && visual.xField) {
           rec.x = meta[visual.xField];
         }
-        if (visual.legendField && visual.type !== "kpi" && visual.type !== "gauge") {
+        if (!isScalarVisual && visual.legendField) {
           rec.series = meta[visual.legendField];
         }
         visual.yFields.forEach((yf, idx) => {
@@ -304,19 +306,20 @@ export class VisualQueryEngine {
             const m = measures.get(yf.field);
             rec[alias] = m ? evalTsMeasure(m.expression, items) : 0;
           } else {
-            const nums = items.map((r) => Number(r[yf.field])).filter((n) => Number.isFinite(n));
+            const values = items.map((r) => r[yf.field]).filter((v) => v != null);
+            const nums = values.map(Number).filter((n) => Number.isFinite(n));
             if (yf.agg === "sum") rec[alias] = nums.reduce((a, b) => a + b, 0);
             else if (yf.agg === "avg") rec[alias] = nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0;
-            else if (yf.agg === "min") rec[alias] = nums.length ? Math.min(...nums) : 0;
-            else if (yf.agg === "max") rec[alias] = nums.length ? Math.max(...nums) : 0;
-            else if (yf.agg === "count_distinct") rec[alias] = new Set(items.map((r) => r[yf.field])).size;
-            else rec[alias] = items.length;
+            else if (yf.agg === "min") rec[alias] = nums.length ? nums.reduce((a, b) => Math.min(a, b)) : 0;
+            else if (yf.agg === "max") rec[alias] = nums.length ? nums.reduce((a, b) => Math.max(a, b)) : 0;
+            else if (yf.agg === "count_distinct") rec[alias] = new Set(values).size;
+            else rec[alias] = yf.field === "*" ? items.length : values.length;
           }
         });
         outRows.push(rec);
       }
 
-      if (visual.xField && visual.type !== "kpi" && visual.type !== "gauge") {
+      if (!isScalarVisual && visual.xField) {
         const sortBy = visual.sortBy ?? (visual.type === "line" || visual.type === "area" || visual.type === "combo" ? "x_asc" : "y_desc");
         outRows.sort((a, b) => {
           if (sortBy === "x_asc" || sortBy === "x_desc") {
@@ -342,13 +345,13 @@ export class VisualQueryEngine {
     const groupCols: string[] = [];
     const selectParts: string[] = [];
 
-    if (visual.type !== "kpi" && visual.type !== "gauge" && visual.xField) {
+    if (!isScalarVisual && visual.xField) {
       const qx = quoteIdent(visual.xField);
       selectParts.push(`${qx} AS "x"`);
       groupCols.push(qx);
     }
 
-    if (visual.legendField && visual.type !== "kpi" && visual.type !== "gauge") {
+    if (!isScalarVisual && visual.legendField) {
       const ql = quoteIdent(visual.legendField);
       selectParts.push(`CAST(${ql} AS VARCHAR) AS "series"`);
       groupCols.push(ql);

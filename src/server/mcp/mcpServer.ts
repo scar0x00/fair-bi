@@ -810,6 +810,7 @@ export function createFairBIMcpServer(
       if (!targetPage) throw new Error("Report has no pages.");
 
       const visId = input.visualId || `vis_${crypto.randomUUID().slice(0, 8)}`;
+      const isScalar = input.type === "kpi" || input.type === "gauge";
       const visual: VisualConfig = {
         id: visId,
         pageId: targetPage.id,
@@ -821,9 +822,9 @@ export function createFairBIMcpServer(
         y: 99,
         w: input.w,
         h: input.h,
-        xField: input.xField,
+        xField: isScalar ? undefined : input.xField,
         yFields: [{ field: input.yField, agg: input.agg, format: input.numberFormat }],
-        legendField: input.legendField,
+        legendField: isScalar ? undefined : input.legendField,
         numberFormat: input.numberFormat,
         kpiTint: input.kpiTint,
         palette: "forest",
@@ -860,7 +861,7 @@ export function createFairBIMcpServer(
     "Run a visual aggregation or TypeScript measure query directly against DuckDB with optional filters.",
     {
       tableName: z.string(),
-      type: z.enum(["kpi", "line", "bar", "column", "donut", "table", "heatmap"]).default("bar"),
+      type: z.enum(["kpi", "gauge", "line", "bar", "column", "donut", "table", "heatmap"]).default("bar"),
       xField: z.string().optional(),
       yField: z.string(),
       agg: z.enum(["sum", "avg", "count", "count_distinct", "min", "max", "measure"]).default("sum"),
