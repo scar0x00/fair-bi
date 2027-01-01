@@ -747,17 +747,12 @@ export function createFairBIMcpServer(
                 },
               ],
       };
-      await db.metadataExec(`
-        INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
-        VALUES (
-          ${escapeSqlLiteral(report.id)},
-          ${escapeSqlLiteral(report.name)},
-          ${escapeSqlLiteral(report.description)},
-          ${escapeSqlLiteral(JSON.stringify(report))},
-          ${escapeSqlLiteral(now)},
-          ${escapeSqlLiteral(now)}
-        )
-      `);
+      const instanceId = crypto.randomUUID();
+      await db.metadataExec(
+        `INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at, instance_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [report.id, report.name, report.description, JSON.stringify(report), now, now, instanceId]
+      );
       return { data: { report }, summary: `Created report "${report.name}" (${report.id})` };
     })
   );

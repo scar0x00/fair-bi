@@ -49,10 +49,16 @@ export function SecurityWorkspace({
 
   useEffect(() => {
     loadEmbeds().catch(() => {});
-  }, []);
+  }, [reports]);
 
   useEffect(() => {
-    if (!embReportId && reports.length > 0) setEmbReportId(reports[0].id);
+    if (reports.length === 0) {
+      if (embReportId) setEmbReportId("");
+      return;
+    }
+    if (!reports.some((r) => r.id === embReportId)) {
+      setEmbReportId(reports[0].id);
+    }
   }, [reports, embReportId]);
 
   const handleCreateRole = async () => {
@@ -351,7 +357,7 @@ export function SecurityWorkspace({
             </select>
             <button
               type="button"
-              disabled={creatingEmbed}
+              disabled={creatingEmbed || !embReportId}
               onClick={handleCreateEmbed}
               className="inline-flex items-center gap-1 rounded-full bg-[#9FE870] px-4 py-1.5 font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
             >

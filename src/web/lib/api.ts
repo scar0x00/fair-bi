@@ -163,11 +163,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  saveReport: (report: Report) =>
-    request<{ report: Report }>(`/api/reports/${encodeURIComponent(report.id)}`, {
-      method: "PUT",
-      body: JSON.stringify(report),
-    }),
+  saveReport: (report: Report, options?: { replace?: boolean }) =>
+    request<{ report: Report }>(
+      `/api/reports/${encodeURIComponent(report.id)}${options?.replace ? "?replace=true" : ""}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(options?.replace ? { ...report, replace: true } : report),
+      }
+    ),
   deleteReport: (id: string) =>
     request<{ ok: boolean }>(`/api/reports/${encodeURIComponent(id)}`, { method: "DELETE" }),
 

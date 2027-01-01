@@ -951,6 +951,7 @@ export async function createFairBIServer(options?: {
         const body = parseInput(schemas.createReport, await requestJson(req));
         const now = new Date().toISOString();
         const id = body.id || `rpt_${crypto.randomUUID().slice(0, 8)}`;
+        const instanceId = crypto.randomUUID();
         const report: Report = {
           id,
           name: body.name || "Untitled Report",
@@ -968,43 +969,78 @@ export async function createFairBIServer(options?: {
             },
           ],
         };
-        await db.metadataExec(`
-          INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
-          VALUES (
-            ${escapeSqlLiteral(report.id)},
-            ${escapeSqlLiteral(report.name)},
-            ${escapeSqlLiteral(report.description)},
-            ${escapeSqlLiteral(JSON.stringify(report))},
-            ${escapeSqlLiteral(now)},
-            ${escapeSqlLiteral(now)}
-          )
-        `);
+        await db.metadataTransaction(async (tx) => {
+          const existing = await tx.one<{ id: string }>("SELECT id FROM _bi_reports WHERE id = ?", [report.id]);
+          await security.revokeEmbedsForReport(report.id, tx);
+          if (existing) {
+            await tx.exec(
+              `UPDATE _bi_reports
+               SET name = ?, description = ?, definition_json = ?, created_at = ?, updated_at = ?, instance_id = ?
+               WHERE id = ?`,
+              [report.name, report.description, JSON.stringify(report), now, now, instanceId, report.id]
+            );
+          } else {
+            await tx.exec(
+              `INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at, instance_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              [report.id, report.name, report.description, JSON.stringify(report), now, now, instanceId]
+            );
+          }
+        });
         return json({ report }, 201);
       }
 
       const reportIdMatch = pathname.match(/^\/api\/reports\/([a-zA-Z0-9_-]+)$/);
       if (reportIdMatch && req.method === "PUT") {
         const id = reportIdMatch[1];
-        const report = parseInput(schemas.updateReport, await requestJson(req));
+        const { replace: replaceBody, ...report } = parseInput(schemas.updateReport, await requestJson(req));
+        const replace = replaceBody === true || url.searchParams.get("replace") === "true";
         const now = new Date().toISOString();
-        const updated: Report = { ...report, id, createdAt: report.createdAt ?? now, updatedAt: now };
-        await db.metadataExec(`
-          INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
-          VALUES (
-            ${escapeSqlLiteral(id)},
-            ${escapeSqlLiteral(updated.name)},
-            ${escapeSqlLiteral(updated.description ?? "")},
-            ${escapeSqlLiteral(JSON.stringify(updated))},
-            ${escapeSqlLiteral(updated.createdAt || now)},
-            ${escapeSqlLiteral(now)}
-          )
-        `);
+        const updated = await db.metadataTransaction(async (tx) => {
+          const existing = await tx.one<{ created_at: string; instance_id: string | null }>(
+            "SELECT created_at, instance_id FROM _bi_reports WHERE id = ?",
+            [id]
+          );
+          const existingInstanceId = existing?.instance_id?.trim() || null;
+          const rotateInstance = replace || !existing || !existingInstanceId;
+          const instanceId = rotateInstance ? crypto.randomUUID() : existingInstanceId;
+          const createdAt = rotateInstance
+            ? (report.createdAt ?? now)
+            : (report.createdAt ?? existing.created_at ?? now);
+          const nextReport: Report = { ...report, id, createdAt, updatedAt: now };
+          if (rotateInstance) {
+            await security.revokeEmbedsForReport(id, tx);
+          }
+          if (existing) {
+            await tx.exec(
+              `UPDATE _bi_reports
+               SET name = ?, description = ?, definition_json = ?, created_at = ?, updated_at = ?, instance_id = ?
+               WHERE id = ?`,
+              [nextReport.name, nextReport.description ?? "", JSON.stringify(nextReport), nextReport.createdAt, now, instanceId, id]
+            );
+          } else {
+            await tx.exec(
+              `INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at, instance_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              [id, nextReport.name, nextReport.description ?? "", JSON.stringify(nextReport), nextReport.createdAt, now, instanceId]
+            );
+          }
+          return nextReport;
+        });
         return json({ report: updated });
       }
 
       if (reportIdMatch && req.method === "DELETE") {
-        await db.metadataExec(`DELETE FROM _bi_reports WHERE id = ${escapeSqlLiteral(reportIdMatch[1])}`);
-        await db.metadataExec(`DELETE FROM _bi_bookmarks WHERE report_id = ${escapeSqlLiteral(reportIdMatch[1])}`);
+        const id = reportIdMatch[1];
+        const deleted = await db.metadataTransaction(async (tx) => {
+          const existing = await tx.one<{ id: string }>("SELECT id FROM _bi_reports WHERE id = ?", [id]);
+          if (!existing) return false;
+          await security.revokeEmbedsForReport(id, tx);
+          await tx.exec("DELETE FROM _bi_bookmarks WHERE report_id = ?", [id]);
+          await tx.exec("DELETE FROM _bi_reports WHERE id = ?", [id]);
+          return true;
+        });
+        if (!deleted) throw new HttpError(404, "Report not found.");
         return json({ ok: true });
       }
 
@@ -1014,7 +1050,7 @@ export async function createFairBIServer(options?: {
           const body = parseInput(schemas.embedVisual, input);
           const verified = await security.verifyEmbedToken(body.embedToken);
           if (!verified) throw new HttpError(403, "Invalid or expired embed token.");
-          const report = await getReport(verified.embed.reportId);
+          const report = verified.report;
           const page = report.pages.find((item) => item.visuals.some((v) => v.id === body.visualId));
           const visual = page?.visuals.find((v) => v.id === body.visualId);
           if (!page || !visual) throw new HttpError(403, "Visual is outside this embed.");
@@ -1040,7 +1076,7 @@ export async function createFairBIServer(options?: {
           const body = parseInput(schemas.embedSlicer, input);
           const verified = await security.verifyEmbedToken(body.embedToken);
           if (!verified?.embed.allowFilters) throw new HttpError(403, "Slicer is unavailable for this embed.");
-          const report = await getReport(verified.embed.reportId);
+          const report = verified.report;
           const slicer = report.pages.flatMap((page) => page.slicers).find((item) => item.id === body.slicerId);
           if (!slicer) throw new HttpError(403, "Slicer is outside this embed.");
           return json({ values: await visualEngine.getSlicerValues(slicer.tableName, slicer.column, verified.role?.rules) });
@@ -1107,7 +1143,7 @@ export async function createFairBIServer(options?: {
       if (embedResolveMatch && req.method === "GET") {
         const verified = await security.verifyEmbedToken(embedResolveMatch[1]);
         if (!verified) return json({ error: "Invalid or expired embed link" }, 404);
-        const report = await getReport(verified.embed.reportId);
+        const report = verified.report;
         const visualTables = new Set(report.pages.flatMap((page) => page.visuals.map((v) => v.tableName)));
         const mRows = await db.metadataQuery<{
           id: string;

@@ -77,6 +77,12 @@ export function normalizeJsonValue(v: unknown): unknown {
   return v;
 }
 
+export interface MetadataTransaction {
+  exec(sql: string, params?: DuckDBValue[]): Promise<void>;
+  query<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T[]>;
+  one<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T | null>;
+}
+
 export class FairBIDatabase {
   private instance!: DuckDBInstance;
   private conn!: DuckDBConnection;
@@ -192,6 +198,33 @@ export class FairBIDatabase {
     return (await this.metadataQuery<T>(sql, params))[0] ?? null;
   }
 
+  async metadataTransaction<T>(fn: (tx: MetadataTransaction) => Promise<T>): Promise<T> {
+    return this.enqueue(async () => {
+      const tx: MetadataTransaction = {
+        exec: async (sql, params) => {
+          await this.metadataConn.run(sql, params);
+        },
+        query: <R = Record<string, unknown>>(sql: string, params?: DuckDBValue[]) =>
+          this.read<R>(this.metadataConn, sql, params),
+        one: async <R = Record<string, unknown>>(sql: string, params?: DuckDBValue[]) =>
+          (await this.read<R>(this.metadataConn, sql, params))[0] ?? null,
+      };
+      await this.metadataConn.run("BEGIN TRANSACTION");
+      try {
+        const result = await fn(tx);
+        await this.metadataConn.run("COMMIT");
+        return result;
+      } catch (err) {
+        try {
+          await this.metadataConn.run("ROLLBACK");
+        } catch {
+          // Ignore rollback failure when DuckDB has already aborted the transaction.
+        }
+        throw err;
+      }
+    });
+  }
+
   private async read<T>(conn: DuckDBConnection, sql: string, params?: DuckDBValue[]) {
     const timer = setTimeout(() => conn.interrupt(), 8_000);
     try {
@@ -305,8 +338,10 @@ export class FairBIDatabase {
         description VARCHAR DEFAULT '',
         definition_json VARCHAR NOT NULL,
         created_at VARCHAR NOT NULL,
-        updated_at VARCHAR NOT NULL
+        updated_at VARCHAR NOT NULL,
+        instance_id VARCHAR
       );
+      ALTER TABLE _bi_reports ADD COLUMN IF NOT EXISTS instance_id VARCHAR;
 
       CREATE TABLE IF NOT EXISTS _bi_bookmarks (
         id VARCHAR PRIMARY KEY,
@@ -385,11 +420,13 @@ export class FairBIDatabase {
         token VARCHAR NOT NULL UNIQUE,
         name VARCHAR NOT NULL,
         report_id VARCHAR NOT NULL,
+        report_instance_id VARCHAR,
         role_id VARCHAR,
         allow_filters BOOLEAN DEFAULT TRUE,
         expires_at VARCHAR,
         created_at VARCHAR NOT NULL
       );
+      ALTER TABLE _bi_embeds ADD COLUMN IF NOT EXISTS report_instance_id VARCHAR;
 
       CREATE TABLE IF NOT EXISTS _bi_settings (
         key VARCHAR PRIMARY KEY,
@@ -397,6 +434,16 @@ export class FairBIDatabase {
         updated_at VARCHAR NOT NULL
       );
     `);
+
+    const legacyReports = await conn.runAndReadAll(
+      "SELECT id FROM _bi_reports WHERE instance_id IS NULL OR trim(instance_id) = ''"
+    );
+    for (const [id] of legacyReports.getRows()) {
+      await conn.run(
+        "UPDATE _bi_reports SET instance_id = ? WHERE id = ? AND (instance_id IS NULL OR trim(instance_id) = '')",
+        [randomUUID(), String(id)]
+      );
+    }
   }
 
   async persistRowsToTable(

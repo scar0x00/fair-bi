@@ -335,7 +335,7 @@ export function ReportWorkspace({
       try {
         const parsed = JSON.parse(String(reader.result)) as Report;
         if (!parsed.pages || !Array.isArray(parsed.pages)) throw new Error("Invalid report file");
-        const { report: saved } = await api.saveReport({ ...parsed, id: report.id });
+        const { report: saved } = await api.saveReport({ ...parsed, id: report.id }, { replace: true });
         onReportUpdated(saved);
         setActivePageId(saved.pages[0]?.id ?? "");
         onNotify("Imported report definition");

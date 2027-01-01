@@ -82,7 +82,7 @@ export const schemas = {
   alert: z.object({ name, tableName: identifier, field: z.union([identifier, z.literal("*")]), agg: aggregate,
     operator: z.enum(["gt", "gte", "lt", "lte", "eq"]), threshold: z.number(), webhookUrl: url.optional() }),
   createReport: z.object(reportFields).partial().extend({ id: key.optional() }),
-  updateReport: z.object({ ...reportFields, createdAt: z.iso.datetime().optional() }),
+  updateReport: z.object({ ...reportFields, createdAt: z.iso.datetime().optional(), replace: z.boolean().optional() }),
   visual: z.object({ visual, filters: filters.optional(), roleId: key.nullable().optional(), embedToken: z.null().optional() }),
   embedVisual: z.object({ visualId: key, filters: filters.optional(), embedToken }),
   slicer: z.object({ tableName: identifier, column: identifier, roleId: key.nullable().optional(), embedToken: z.null().optional() }),
