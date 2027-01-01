@@ -125,11 +125,18 @@ jobs:
           export FAIR_BI_MCP_TOKEN="$(openssl rand -hex 32)"
           export FAIR_BI_EMBED_SECRET="$(openssl rand -hex 32)"
           export FAIR_BI_DATA_KEY="$(openssl rand -hex 32)"
+          tls_dir=$(mktemp -d)
+          chmod 755 "$tls_dir"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -keyout "$tls_dir/key.pem" -out "$tls_dir/cert.pem" -days 1 -nodes \
+            -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+          chmod 644 "$tls_dir/cert.pem" "$tls_dir/key.pem"
+          trap 'docker rm -fv fair-bi-ci fair-bi-ci-tls >/dev/null 2>&1 || true; rm -rf "$tls_dir"' EXIT
+
           docker run -d --name fair-bi-ci -p 127.0.0.1:3101:3000 \
             --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
             --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --cpus 2 --memory 1g \
             -v /data -e FAIR_BI_API_TOKEN -e FAIR_BI_MCP_TOKEN -e FAIR_BI_EMBED_SECRET -e FAIR_BI_DATA_KEY fair-bi:ci
-          trap 'docker rm -fv fair-bi-ci >/dev/null' EXIT
           for i in $(seq 1 30); do
             if curl -fsS --max-time 2 http://127.0.0.1:3101/api/health >/dev/null 2>&1; then break; fi
             sleep 1
@@ -139,5 +146,24 @@ jobs:
             exit 1
           fi
           test "$(docker exec fair-bi-ci bun -e 'console.log(process.getuid())')" -ne 0
-          test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:3101/api/reports)" = 401
-          curl -fsS --max-time 5 -H "Authorization: Bearer $FAIR_BI_API_TOKEN" http://127.0.0.1:3101/api/reports >/dev/null
+          test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $FAIR_BI_API_TOKEN" \
+            -H "X-Forwarded-Proto: https" \
+            http://127.0.0.1:3101/api/reports)" = 426
+
+          docker run -d --name fair-bi-ci-tls -p 127.0.0.1:3102:3000 \
+            --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --cpus 2 --memory 1g \
+            -v /data -v "$tls_dir:/certs:ro" \
+            -e FAIR_BI_API_TOKEN -e FAIR_BI_MCP_TOKEN -e FAIR_BI_EMBED_SECRET -e FAIR_BI_DATA_KEY \
+            -e FAIR_BI_TLS_CERT_FILE=/certs/cert.pem -e FAIR_BI_TLS_KEY_FILE=/certs/key.pem fair-bi:ci
+          for i in $(seq 1 30); do
+            if curl --cacert "$tls_dir/cert.pem" -fsS --max-time 2 https://127.0.0.1:3102/api/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          if ! curl --cacert "$tls_dir/cert.pem" -fsS --max-time 5 https://127.0.0.1:3102/api/health; then
+            docker logs fair-bi-ci-tls
+            exit 1
+          fi
+          test "$(curl --cacert "$tls_dir/cert.pem" -sS --max-time 5 -o /dev/null -w '%{http_code}' https://127.0.0.1:3102/api/reports)" = 401
+          curl --cacert "$tls_dir/cert.pem" -fsS --max-time 5 -H "Authorization: Bearer $FAIR_BI_API_TOKEN" https://127.0.0.1:3102/api/reports >/dev/null

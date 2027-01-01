@@ -23,7 +23,7 @@ Copy `.env.example` to `.env`. Generate a distinct value for each of the four fi
 docker compose up -d --build
 ```
 
-Open **http://localhost:3000** and sign in with `FAIR_BI_API_TOKEN`. The application publishes that port on IPv4 loopback. Compose persists both database files in the `fair-bi-data` volume.
+The Compose service publishes port `3000` on IPv4 loopback (`127.0.0.1:3000:3000`) and persists both database files in the `fair-bi-data` volume. Because remote and bridged container traffic cannot use plaintext HTTP for authenticated REST, session, MCP, or embed endpoints, configure one of the TLS deployment modes below (direct TLS via mounted PEM files or a private, explicitly trusted HTTPS reverse proxy). `GET /api/health` remains available over HTTP for container and load-balancer health probes.
 
 The optional LiteLLM profile runs on a private Compose network without a published port or internet egress. To enable it, set `FAIR_BI_LITELLM_MASTER_KEY` to `sk-` followed by a new 64-character hexadecimal secret. Set `FAIR_BI_AI_API_KEY` to the credential Fair BI should use with the sidecar, then run `docker compose --profile litellm up -d`. To use a hosted AI provider, configure its HTTPS endpoint directly in Fair BI or configure a separately operated HTTPS LiteLLM gateway.
 
@@ -35,9 +35,17 @@ bun run build
 bun run start
 ```
 
-The default development server binds to `127.0.0.1:3000`. Run `bun run dev` to use the Vite interface on `127.0.0.1:5173`. For a single-user local development session, Fair BI accepts loopback API and MCP clients without credentials when authentication is unconfigured. Use `FAIR_BI_API_TOKEN`, `FAIR_BI_MCP_TOKEN`, and `FAIR_BI_EMBED_SECRET` for production, a non-loopback bind, or a reverse-proxied deployment. Use independent random values of at least 32 characters.
+The default development server binds to `127.0.0.1:3000`. Run `bun run dev` to use the Vite interface on `127.0.0.1:5173`. For a single-user local development session, Fair BI accepts direct loopback HTTP connections (`127.0.0.1`, `::1`, `localhost`) without proxy forwarding headers, and accepts loopback API and MCP clients without credentials when authentication is unconfigured. Use `FAIR_BI_API_TOKEN`, `FAIR_BI_MCP_TOKEN`, and `FAIR_BI_EMBED_SECRET` for production, a non-loopback bind, or a reverse-proxied deployment. Use independent random values of at least 32 characters.
 
-Set `FAIR_BI_PUBLIC_ORIGIN` to the browser-visible HTTPS origin when a trusted proxy terminates TLS. The proxy should preserve the public host and set `X-Forwarded-Proto: https`. Use `FAIR_BI_ALLOWED_ORIGINS` for additional browser origins and `FAIR_BI_EMBED_FRAME_ORIGINS` for sites that may frame shared reports. Both accept comma-separated exact origins with no trailing slash. A shared report remains available as a standalone URL.
+## Transport Security & Deployment Modes
+
+Fair BI enforces HTTPS (`426 Upgrade Required` on plaintext HTTP) for all remote REST API (`/api/*` except `GET /api/health`), `/session`, `/mcp`, `/embed/:token`, and credential-bearing requests. HTTPS responses include `Strict-Transport-Security` and set the `Secure` attribute on session cookies. Three deployment modes are supported:
+
+1. **Local loopback development (HTTP):** Run directly on `127.0.0.1` or `::1` without proxy headers (`bun run dev` or `bun run start`). Plaintext HTTP is permitted only when both the socket peer IP and request host are loopback and no forwarded proxy headers are present.
+2. **Trusted HTTPS reverse proxy (private network / loopback):** Terminate TLS at a reverse proxy (Caddy, nginx, Traefik, etc.) on a private or loopback link. Set `FAIR_BI_TRUSTED_PROXIES` to the comma-separated private or loopback IP addresses or CIDR ranges of that proxy (for example `127.0.0.1` or `172.18.0.0/16`), and set `FAIR_BI_PUBLIC_ORIGIN` to the canonical `https://` browser origin (for example `https://bi.example.com`). The proxy must preserve the `Host` header and send `X-Forwarded-Proto: https` (or RFC 7239 `Forwarded: proto=https`). Forwarded scheme headers from untrusted peers are ignored, and plaintext `http` forwarded by a trusted proxy is rejected with `426`.
+3. **Direct TLS termination:** Set `FAIR_BI_TLS_CERT_FILE` and `FAIR_BI_TLS_KEY_FILE` (and optionally `FAIR_BI_TLS_CA_FILE`) to readable PEM files (mounted read-only in Docker) so Bun serves HTTPS directly without an intermediate proxy. If the certificate does not include `127.0.0.1` in its SAN, set `FAIR_BI_PUBLIC_ORIGIN` to the canonical `https://` hostname on the certificate so the container health check verifies TLS against that hostname.
+
+Use `FAIR_BI_ALLOWED_ORIGINS` for additional browser origins and `FAIR_BI_EMBED_FRAME_ORIGINS` for sites that may frame shared reports. Both accept comma-separated exact origins with no trailing slash. A shared report remains available as a standalone URL.
 
 ## Workspace access and MCP
 
