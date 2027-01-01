@@ -141,6 +141,15 @@ export interface MetadataTransaction {
   one<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T | null>;
 }
 
+export interface BoundedQueryOptions {
+  maxRows: number;
+  maxBytes: number;
+  params?: DuckDBValue[];
+  rowLimitMessage?: string;
+  byteLimitMessage?: string;
+  signal?: AbortSignal;
+}
+
 export class FairBIDatabase {
   private instance!: DuckDBInstance;
   private conn!: DuckDBConnection;
@@ -440,6 +449,74 @@ export class FairBIDatabase {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Streams analytical rows from DuckDB while enforcing strict row and UTF-8
+   * JSON byte budgets incrementally per row, before materializing unbounded data
+   * on the Bun heap. Callers pass a synchronous `onRow` callback to avoid
+   * invoking other database operations while holding the connection queue.
+   */
+  async streamBounded<T = Record<string, unknown>>(
+    sql: string,
+    options: BoundedQueryOptions,
+    onRow: (row: T) => void
+  ): Promise<{ rowCount: number; bytes: number }> {
+    const { maxRows, maxBytes, params, rowLimitMessage, byteLimitMessage, signal } = options;
+    if (signal?.aborted) {
+      throw new HttpError(503, "Visual query was cancelled.");
+    }
+    return this.enqueue(async () => {
+      if (signal?.aborted) {
+        throw new HttpError(503, "Visual query was cancelled.");
+      }
+      const onAbort = () => this.conn.interrupt();
+      const timer = setTimeout(() => this.conn.interrupt(), 8_000);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      let result: Awaited<ReturnType<DuckDBConnection["stream"]>> | undefined;
+      try {
+        result = await this.conn.stream(sql, params);
+        let rowCount = 0;
+        let bytes = 2; // Account for JSON array delimiters "[]"
+        for await (const batch of result.yieldRowObjectJson()) {
+          if (signal?.aborted) {
+            throw new HttpError(503, "Visual query was cancelled.");
+          }
+          for (const rawRow of batch) {
+            if (signal?.aborted) {
+              throw new HttpError(503, "Visual query was cancelled.");
+            }
+            if (rowCount + 1 > maxRows) {
+              throw new HttpError(413, rowLimitMessage ?? "Query result exceeds the row limit.");
+            }
+            const value = normalizeJsonValue(rawRow) as T;
+            const rowBytes = Buffer.byteLength(JSON.stringify(value));
+            bytes += rowBytes + (rowCount > 0 ? 1 : 0);
+            if (bytes > maxBytes) {
+              throw new HttpError(413, byteLimitMessage ?? "Query result exceeds the host memory budget.");
+            }
+            onRow(value);
+            rowCount += 1;
+          }
+        }
+        return { rowCount, bytes };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        result?.closeSync();
+      }
+    });
+  }
+
+  async queryBounded<T = Record<string, unknown>>(
+    sql: string,
+    options: BoundedQueryOptions
+  ): Promise<T[]> {
+    const rows: T[] = [];
+    await this.streamBounded<T>(sql, options, (row) => {
+      rows.push(row);
+    });
+    return rows;
   }
 
   async readOnlySql(sql: string, limit = 500): Promise<Record<string, unknown>[]> {

@@ -444,7 +444,9 @@ export class AutomationEngine {
           h: 2,
           yFields: [{ field: preCheck.field, agg: preCheck.agg }],
         },
-        []
+        [],
+        undefined,
+        { signal: controller.signal }
       );
 
       if (isCancelled()) {

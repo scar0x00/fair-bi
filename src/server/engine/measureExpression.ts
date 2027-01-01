@@ -61,14 +61,14 @@ function column(name: string) {
 }
 
 function compileTs(source: string) {
-  type Eval = (rows: MeasureRows) => Value;
+  type Eval = (rows: MeasureRows, rowCount?: number) => Value;
   return visit<Eval>(parse(source), {
     literal: (value) => () => value,
     identifier: invalid,
-    unary: (op, value) => (rows) => op === "-" ? -Number(value(rows)) : Number(value(rows)),
-    binary: (op, left, right) => (rows) => {
-      const a = left(rows);
-      const b = right(rows);
+    unary: (op, value) => (rows, rowCount) => op === "-" ? -Number(value(rows, rowCount)) : Number(value(rows, rowCount)),
+    binary: (op, left, right) => (rows, rowCount) => {
+      const a = left(rows, rowCount);
+      const b = right(rows, rowCount);
       switch (op) {
         case "+": return Number(a) + Number(b);
         case "-": return Number(a) - Number(b);
@@ -84,10 +84,10 @@ function compileTs(source: string) {
         default: return invalid();
       }
     },
-    condition: (test, yes, no) => (rows) => test(rows) ? yes(rows) : no(rows),
+    condition: (test, yes, no) => (rows, rowCount) => test(rows, rowCount) ? yes(rows, rowCount) : no(rows, rowCount),
     call(name, args) {
       if (!aggregates.has(name)) return invalid();
-      if (name === "count" && args.length === 0) return (rows) => rows.length;
+      if (name === "count" && args.length === 0) return (rows, rowCount) => rowCount ?? rows.length;
       const arg = args[0] as jsep.Literal | undefined;
       if (args.length !== 1 || arg?.type !== "Literal" || typeof arg.value !== "string") return invalid();
       const field = arg.value;
@@ -105,6 +105,31 @@ function compileTs(source: string) {
       };
     },
   });
+}
+
+/**
+ * Returns the deduplicated list of column names referenced by a TypeScript
+ * measure expression so callers can project only required columns.
+ */
+export function getTsMeasureColumns(source: string): string[] {
+  const cols = new Set<string>();
+  visit<void>(parse(source), {
+    literal: () => {},
+    identifier: invalid,
+    unary: () => {},
+    binary: () => {},
+    condition: () => {},
+    call(name, args) {
+      if (!aggregates.has(name)) return invalid();
+      if (name === "count" && args.length === 0) return;
+      const arg = args[0] as jsep.Literal | undefined;
+      if (args.length !== 1 || arg?.type !== "Literal" || typeof arg.value !== "string") return invalid();
+      const field = arg.value;
+      column(field);
+      cols.add(field);
+    },
+  });
+  return [...cols];
 }
 
 export function compileDuckDbMeasure(source: string): string {
@@ -139,7 +164,7 @@ export function validateMeasure(kind: Measure["kind"], expression: string) {
   else compileDuckDbMeasure(expression);
 }
 
-export function evalTsMeasure(source: string, rows: MeasureRows): number {
-  const value = Number(compileTs(source)(rows));
+export function evalTsMeasure(source: string, rows: MeasureRows, rowCount?: number): number {
+  const value = Number(compileTs(source)(rows, rowCount));
   return Number.isFinite(value) ? Math.round(value * 10_000) / 10_000 : 0;
 }
