@@ -126,7 +126,8 @@ export async function createFairBIServer(options?: {
 
   function requestError(req: Request, error: unknown): Response {
     if (error instanceof HttpError) {
-      const headers = error.status === 426 ? { upgrade: "TLS/1.2" } : undefined;
+      const headers = new Headers(error.headers);
+      if (error.status === 426) headers.set("Upgrade", "TLS/1.2");
       return Response.json({ error: error.message }, { status: error.status, headers });
     }
     const requestId = crypto.randomUUID();
@@ -1134,29 +1135,24 @@ export async function createFairBIServer(options?: {
         if (!isHealth && (api || mcp || session || embed || access.hasCredentials(req))) {
           access.requireTransport(req, url, address);
         }
+        if (embed) access.rateLimitPreAuth(req, address, false);
         if (api || mcp || session) {
           if (!access.originAllowed(req, url, address)) throw new HttpError(403, "Origin is not allowed.");
           if (req.method === "OPTIONS") return respond(new Response(null, { status: 204 }));
           const embedResolve = req.method === "GET" && /^\/api\/embed\/[a-zA-Z0-9_-]+$/.test(pathname);
           const embedQuery = req.method === "POST" && ["/api/visuals/query", "/api/slicers/values"].includes(pathname);
-          const isLogin = session && req.method === "POST";
-          const isLogout = session && req.method === "DELETE";
-          if (!isHealth && (isLogin || isLogout || embedResolve)) {
-            access.rateLimitPreAuth(req, address, isLogin);
+          if (session && req.method === "POST") {
+            access.rateLimitPreAuth(req, address, true);
+            return respond(await access.login(req, url, address));
           }
-          if (isLogin) return respond(await access.login(req, url, address));
-          if (isLogout) return respond(access.logout(req, url, address));
-          let principal: Principal | null = null;
-          let authIdentity: string | null = null;
-          if (!isHealth && !embedResolve) {
-            const authenticated = await access.authenticateDetailed(req, url, address, mcp);
-            principal = authenticated?.principal ?? null;
-            authIdentity = authenticated?.identity ?? null;
+          if (session && req.method === "DELETE") {
+            return respond(await access.logout(req, url, address));
           }
-          if (!isHealth && !embedResolve) {
-            const anonymousEmbed = embedQuery && (!authIdentity || authIdentity === "local");
-            if (principal && authIdentity && !anonymousEmbed) {
-              access.rateLimitAuthenticated(req, address, authIdentity);
+          const authenticated = isHealth || embedResolve ? null : await access.authenticate(req, url, address, mcp);
+          const principal = authenticated?.principal ?? null;
+          if (!isHealth) {
+            if (authenticated) {
+              access.rateLimitAuthenticated(req, address, authenticated.identity);
             } else {
               access.rateLimitPreAuth(req, address, false);
             }
