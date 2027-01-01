@@ -5,6 +5,7 @@ import { api } from "@web/lib/api";
 import { buildEChartsOption } from "@web/lib/echartsBuilder";
 import { formatValue } from "@web/lib/format";
 import { EChartCanvas } from "./EChartCanvas";
+import { AskDataSkeleton } from "./Skeletons";
 
 interface AskDataBarProps {
   pageId: string;
@@ -103,7 +104,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
           <button
             type="submit"
             disabled={asking || !question.trim()}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#111813] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#163300] disabled:opacity-45"
+            className="pressable inline-flex shrink-0 items-center gap-1 rounded-full bg-[#111813] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#163300] disabled:opacity-45"
           >
             <Send className="h-3 w-3" />
             <span className="hidden sm:inline">{asking ? "Analyzing..." : "Ask"}</span>
@@ -114,7 +115,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
           type="button"
           onClick={() => setShowConfig((v) => !v)}
           title="Configure LiteLLM / OpenAI / Anthropic / Gemini / Ollama"
-          className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12px] font-semibold transition-colors ${
+          className={`pressable inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12px] font-semibold ${
             showConfig
               ? "border-[#111813] bg-[#111813] text-white"
               : "border-[#E4E8E0] bg-white text-[#515D54] hover:bg-[#F1F3EE] hover:text-[#111813]"
@@ -130,14 +131,14 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
       </div>
 
       {/* Quick Prompts (horizontally scrollable on phone) */}
-      {!result && !showConfig && (
+      {!result && !asking && !showConfig && (
         <div className="no-scrollbar mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {SUGGESTIONS.map((s) => (
             <button
               key={s}
               type="button"
               onClick={() => submitQuestion(s)}
-              className="shrink-0 rounded-full border border-[#ECEFE9] bg-[#FAFBF9] px-2.5 py-1 text-[11px] font-medium text-[#515D54] hover:border-[#CFD6CA] hover:text-[#111813]"
+              className="pressable shrink-0 rounded-full border border-[#ECEFE9] bg-[#FAFBF9] px-2.5 py-1 text-[11px] font-medium text-[#515D54] hover:border-[#CFD6CA] hover:text-[#111813]"
             >
               {s}
             </button>
@@ -145,9 +146,12 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
         </div>
       )}
 
+      {/* Ask Data Thinking Skeleton */}
+      {asking && <AskDataSkeleton />}
+
       {/* AI Provider Config Panel (LiteLLM / OpenRouter / OpenAI / Gemini / Anthropic / Ollama) */}
       {showConfig && (
-        <div className="mt-3 rounded-2xl border border-[#E4E8E0] bg-[#FAFBF9] p-4 text-[12px]">
+        <div className="fair-reveal mt-3 rounded-2xl border border-[#E4E8E0] bg-[#FAFBF9] p-4 text-[12px]">
           <div className="mb-2.5 flex items-center justify-between">
             <div>
               <h3 className="font-semibold text-[#111813]">Ask Data LLM Provider (LiteLLM & Multi-Provider)</h3>
@@ -234,8 +238,8 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
       )}
 
       {/* Ask Data Live Answer + Generated ECharts Visual Preview */}
-      {result && (
-        <div className="mt-3 rounded-2xl border border-[#DCE5D5] bg-[#FAFBF9] p-4">
+      {result && !asking && (
+        <div className="fair-reveal mt-3 rounded-2xl border border-[#DCE5D5] bg-[#FAFBF9] p-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">

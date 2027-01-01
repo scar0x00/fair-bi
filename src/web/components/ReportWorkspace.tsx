@@ -531,7 +531,7 @@ export function ReportWorkspace({
 
       {/* Saved Bookmarks Bar */}
       {showBookmarks && (
-        <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E8E0] bg-[#FAFBF9] px-4 py-2.5 text-[12px] sm:px-5">
+        <div className="fair-reveal no-print flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E8E0] bg-[#FAFBF9] px-4 py-2.5 text-[12px] sm:px-5">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-[#515D54]">Saved Views:</span>
             {reportBookmarks.length === 0 ? (
@@ -654,7 +654,7 @@ export function ReportWorkspace({
                       key={String(val)}
                       type="button"
                       onClick={() => toggleFilterValue(slicer.tableName, slicer.column, val)}
-                      className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-medium transition-colors duration-150 ${
+                      className={`pressable shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-medium ${
                         isActive
                           ? "bg-[#111813] text-white"
                           : "border border-[#E4E8E0] bg-white text-[#515D54] hover:border-[#CFD6CA] hover:text-[#111813]"
@@ -804,9 +804,9 @@ export function ReportWorkspace({
           )}
         </div>
 
-        {/* Responsive Visual Inspector (Overlay drawer on mobile, docked sidebar on desktop) */}
+        {/* Responsive Visual Inspector (iOS drawer curve on entry) */}
         {editMode && selectedVisual && (
-          <div className="fixed inset-y-0 right-0 z-40 shadow-xl md:static md:z-auto md:shadow-none">
+          <div className="fair-drawer-right fixed inset-y-0 right-0 z-40 shadow-xl md:static md:z-auto md:shadow-none">
             <VisualInspector
               visual={selectedVisual}
               datasets={datasets}
@@ -919,15 +919,15 @@ export function ReportWorkspace({
         </div>
       )}
 
-      {/* Focus Mode Overlay */}
+      {/* Focus Mode Overlay (Emil modal recipe: scale(0.96) + backdrop opacity 220ms ease-out) */}
       {focusState && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 sm:p-6 backdrop-blur-[2px]"
+          className="fair-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 sm:p-6 backdrop-blur-[2px]"
           onClick={() => setFocusState(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex h-[88vh] w-full max-w-5xl flex-col rounded-2xl border border-[#E4E8E0] bg-white p-4 sm:p-6"
+            className="fair-modal flex h-[88vh] w-full max-w-5xl flex-col rounded-2xl border border-[#E4E8E0] bg-white p-4 sm:p-6"
           >
             <div className="mb-4 flex items-center justify-between gap-2">
               <div className="min-w-0">

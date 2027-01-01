@@ -20,6 +20,7 @@ import { api } from "@web/lib/api";
 import { buildEChartsOption } from "@web/lib/echartsBuilder";
 import { downloadCsv, formatValue } from "@web/lib/format";
 import { EChartCanvas, type EChartCanvasHandle } from "./EChartCanvas";
+import { VisualSkeleton } from "./Skeletons";
 
 interface VisualCardProps {
   visual: VisualConfig;
@@ -175,6 +176,9 @@ export function VisualCard({
     });
   }, [data, visual.type, tableSort]);
 
+  const isInitialLoading = loading && !data;
+  const isRefetching = loading && Boolean(data);
+
   // --- KPI CARD RENDER (Airy pastel tile inspired by ref #3) ---
   if (visual.type === "kpi") {
     const tint = KPI_TINT_STYLES[visual.kpiTint ?? "none"];
@@ -185,10 +189,13 @@ export function VisualCard({
     return (
       <div
         onClick={() => editMode && onSelect()}
-        className={`group relative flex h-full flex-col justify-between overflow-hidden rounded-2xl border p-3.5 sm:p-4 transition-colors duration-150 ${tint.card} ${
+        className={`fair-card group relative flex h-full flex-col justify-between overflow-hidden rounded-2xl border p-3.5 sm:p-4 ${tint.card} ${
           editMode ? "cursor-pointer" : ""
         } ${selected && editMode ? "ring-2 ring-[#163300] ring-offset-2 ring-offset-[#F6F7F5]" : ""}`}
       >
+        {isRefetching && (
+          <div className="fair-loading-bar pointer-events-none absolute inset-x-0 top-0" aria-hidden="true" />
+        )}
         <div className="flex items-start justify-between gap-2 min-w-0">
           <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
             <span className={`flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full ${tint.iconBg}`}>
@@ -207,7 +214,7 @@ export function VisualCard({
           </div>
 
           {editMode && (
-            <div className="touch-visible flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+            <div className="touch-visible flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
               <button
                 type="button"
                 title="Configure visual"
@@ -215,7 +222,7 @@ export function VisualCard({
                   e.stopPropagation();
                   onSelect();
                 }}
-                className="flex h-7 w-7 items-center justify-center rounded-full bg-white/90 text-[#111813] hover:bg-white"
+                className="pressable flex h-7 w-7 items-center justify-center rounded-full bg-white/90 text-[#111813] hover:bg-white"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
               </button>
@@ -226,7 +233,7 @@ export function VisualCard({
                   e.stopPropagation();
                   onDelete();
                 }}
-                className="flex h-7 w-7 items-center justify-center rounded-full bg-white/90 text-[#B42318] hover:bg-white"
+                className="pressable flex h-7 w-7 items-center justify-center rounded-full bg-white/90 text-[#B42318] hover:bg-white"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -234,25 +241,33 @@ export function VisualCard({
           )}
         </div>
 
-        <div className="mt-2.5 flex flex-wrap items-end justify-between gap-1.5 min-w-0">
-          {loading ? (
-            <div className="h-7 w-24 rounded-lg bg-black/10 skeleton-pulse" />
+        <div
+          data-refetching={isRefetching ? "true" : "false"}
+          className="fair-refetch-surface mt-2.5 flex flex-wrap items-end justify-between gap-1.5 min-w-0"
+        >
+          {isInitialLoading ? (
+            <>
+              <div className="fair-shimmer-tinted h-7 w-24 rounded-lg" />
+              <div className="fair-shimmer-tinted h-5 w-16 rounded-full" />
+            </>
           ) : error ? (
             <span className="truncate text-xs font-medium text-[#B42318]">{error}</span>
           ) : (
-            <div
-              className={`truncate text-[22px] sm:text-[26px] xl:text-[28px] font-bold leading-none tracking-[-0.03em] tabular-nums ${tint.value}`}
-            >
-              {formatValue(val, fmt)}
-            </div>
-          )}
-          {visual.kpiDeltaLabel && !loading && !error && (
-            <span
-              className={`inline-flex max-w-full items-center gap-1 truncate rounded-full px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold ${tint.badge}`}
-            >
-              <Sparkles className="h-2.5 w-2.5 shrink-0" />
-              <span className="truncate">{visual.kpiDeltaLabel}</span>
-            </span>
+            <>
+              <div
+                className={`truncate text-[22px] sm:text-[26px] xl:text-[28px] font-bold leading-none tracking-[-0.03em] tabular-nums ${tint.value}`}
+              >
+                {formatValue(val, fmt)}
+              </div>
+              {visual.kpiDeltaLabel && (
+                <span
+                  className={`inline-flex max-w-full items-center gap-1 truncate rounded-full px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold ${tint.badge}`}
+                >
+                  <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">{visual.kpiDeltaLabel}</span>
+                </span>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -263,12 +278,15 @@ export function VisualCard({
   return (
     <div
       onClick={() => editMode && onSelect()}
-      className={`group relative flex h-full flex-col rounded-2xl border bg-white p-4 transition-colors duration-150 ${
+      className={`fair-card group relative flex h-full flex-col overflow-hidden rounded-2xl border bg-white p-4 ${
         selected && editMode
           ? "border-[#163300] ring-2 ring-[#163300]/20"
-          : "border-[#E4E8E0] hover:border-[#CFD6CA]"
+          : "border-[#E4E8E0]"
       }`}
     >
+      {isRefetching && (
+        <div className="fair-loading-bar pointer-events-none absolute inset-x-0 top-0" aria-hidden="true" />
+      )}
       {/* Header */}
       <div className="mb-2 flex items-start justify-between gap-2">
         <div className="min-w-0">
@@ -382,19 +400,12 @@ export function VisualCard({
       </div>
 
       {/* Body */}
-      <div className="relative min-h-0 flex-1">
-        {loading ? (
-          <div className="flex h-full flex-col justify-end gap-2.5 rounded-xl bg-[#F6F7F5] p-4">
-            <div className="flex h-full items-end gap-3">
-              {[42, 68, 54, 88, 72, 95, 62].map((h, i) => (
-                <div
-                  key={i}
-                  style={{ height: `${h}%` }}
-                  className="flex-1 rounded-t-lg bg-[#E4E8E0] skeleton-pulse"
-                />
-              ))}
-            </div>
-          </div>
+      <div
+        data-refetching={isRefetching ? "true" : "false"}
+        className="fair-refetch-surface relative min-h-0 flex-1"
+      >
+        {isInitialLoading ? (
+          <VisualSkeleton type={visual.type} />
         ) : error ? (
           <div className="flex h-full flex-col items-center justify-center rounded-xl bg-[#FFF6F5] p-4 text-center">
             <p className="text-xs font-semibold text-[#B42318]">Unable to query {visual.tableName}</p>

@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { DatasetTable, QueryExecutionResult, QueryRunLog, TsQuery } from "@shared/types";
 import { api } from "@web/lib/api";
+import { TableSkeleton } from "./Skeletons";
 
 interface TsQueryStudioProps {
   queries: TsQuery[];
@@ -416,13 +417,15 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
                   type="button"
                   disabled={running}
                   onClick={handleRun}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#9FE870] px-4 py-1.5 text-[12px] font-bold text-[#122B05] transition-colors hover:bg-[#8FDE5D] disabled:opacity-60"
+                  className="pressable inline-flex items-center gap-1.5 rounded-full bg-[#9FE870] px-4 py-1.5 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
                   {running ? "Running in Bun..." : "Run in Bun & Persist"}
                 </button>
               </div>
             </div>
+
+            {running && <div className="fair-loading-bar shrink-0" aria-label="Executing TypeScript query in Bun" />}
 
             {showParams && (
               <div className="flex items-center gap-3 border-b border-[#E4E8E0] bg-[#FAFBF9] px-5 py-2 text-[12px]">
@@ -491,7 +494,9 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
 
               <div className="min-h-0 flex-1 overflow-auto p-4">
                 {bottomTab === "preview" && (
-                  result && result.status === "success" ? (
+                  running ? (
+                    <TableSkeleton rows={6} cols={5} compact />
+                  ) : result && result.status === "success" ? (
                     <div className="overflow-auto rounded-xl border border-[#E4E8E0] bg-white">
                       <table className="w-full border-collapse text-left text-[12px] tabular-nums">
                         <thead className="sticky top-0 bg-[#F6F7F5]">
