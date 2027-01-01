@@ -88,7 +88,7 @@ export async function createFairBIServer(options?: {
   try {
     await connectors.migrateSecrets();
     await askData.migrateSecrets();
-    await security.revokeLegacyEmbeds();
+    await security.revokeStaleEmbeds();
     await initializeMcpAudit(db);
     await db.metadataExec(
       "UPDATE _bi_measures SET expression = ? WHERE id = 'msr_target_attainment' AND expression = ?",

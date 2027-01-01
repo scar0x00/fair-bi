@@ -2,7 +2,11 @@ import crypto from "node:crypto";
 import { BLANK_REPORT_INSTANCE_PATTERN, FairBIDatabase, escapeSqlLiteral } from "../db/duckdb";
 import { HttpError } from "../httpError";
 import { parseInput, permission, roleRules } from "../schemas";
-import type { EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
+import type { CreatedEmbedLink, EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
+
+function hashEmbedToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
 
 export class SecurityEngine {
   private readonly signingSecret: string | Buffer;
@@ -24,10 +28,10 @@ export class SecurityEngine {
       .digest();
   }
 
-  async revokeLegacyEmbeds() {
+  async revokeStaleEmbeds() {
     await this.db.metadataExec(`
       DELETE FROM _bi_embeds
-      WHERE NOT regexp_full_match(token, 'fbi_[0-9a-f]{32}_[A-Za-z0-9_-]{43}')
+      WHERE NOT regexp_full_match(token_hash, '[0-9a-f]{64}')
          OR NOT EXISTS (
            SELECT 1 FROM _bi_reports r
            WHERE r.id = _bi_embeds.report_id
@@ -115,7 +119,6 @@ export class SecurityEngine {
   async listEmbeds(): Promise<EmbedLink[]> {
     const rows = await this.db.metadataQuery<{
       id: string;
-      token: string;
       name: string;
       report_id: string;
       role_id: string | null;
@@ -123,7 +126,7 @@ export class SecurityEngine {
       expires_at: string | null;
       created_at: string;
     }>(`
-      SELECT e.id, e.token, e.name, e.report_id, e.role_id, e.allow_filters, e.expires_at, e.created_at
+      SELECT e.id, e.name, e.report_id, e.role_id, e.allow_filters, e.expires_at, e.created_at
       FROM _bi_embeds e
       INNER JOIN _bi_reports r
         ON r.id = e.report_id
@@ -134,7 +137,6 @@ export class SecurityEngine {
 
     return rows.map((r) => ({
       id: r.id,
-      token: r.token,
       name: r.name,
       reportId: r.report_id,
       roleId: r.role_id,
@@ -150,7 +152,7 @@ export class SecurityEngine {
     roleId?: string | null;
     allowFilters?: boolean;
     expiresInDays?: number | null;
-  }): Promise<EmbedLink> {
+  }): Promise<CreatedEmbedLink> {
     return this.db.metadataTransaction(async (tx) => {
       const report = await tx.one<{ instance_id: string | null }>(
         "SELECT instance_id FROM _bi_reports WHERE id = ?",
@@ -172,7 +174,6 @@ export class SecurityEngine {
 
       const link: EmbedLink = {
         id,
-        token: "",
         name: input.name.trim() || "Shared Embed Link",
         reportId: input.reportId,
         roleId: input.roleId || null,
@@ -181,14 +182,14 @@ export class SecurityEngine {
         createdAt: now,
       };
 
-      link.token = `fbi_${id.slice(4)}_${this.signPayload(link, reportInstanceId).toString("base64url")}`;
+      const token = `fbi_${id.slice(4)}_${this.signPayload(link, reportInstanceId).toString("base64url")}`;
 
       await tx.exec(
-        `INSERT INTO _bi_embeds (id, token, name, report_id, report_instance_id, role_id, allow_filters, expires_at, created_at)
+        `INSERT INTO _bi_embeds (id, token_hash, name, report_id, report_instance_id, role_id, allow_filters, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [link.id, link.token, link.name, link.reportId, reportInstanceId, link.roleId, link.allowFilters, link.expiresAt, now]
+        [link.id, hashEmbedToken(token), link.name, link.reportId, reportInstanceId, link.roleId, link.allowFilters, link.expiresAt, now]
       );
-      return link;
+      return { ...link, token };
     });
   }
 
@@ -197,7 +198,7 @@ export class SecurityEngine {
     if (!match) return null;
     const row = await this.db.metadataOne<{
       id: string;
-      token: string;
+      token_hash: string;
       name: string;
       report_id: string;
       report_instance_id: string | null;
@@ -210,7 +211,7 @@ export class SecurityEngine {
     }>(
       `SELECT
          e.id,
-         e.token,
+         e.token_hash,
          e.name,
          e.report_id,
          e.report_instance_id,
@@ -227,6 +228,11 @@ export class SecurityEngine {
     );
 
     if (!row) return null;
+    const providedHash = Buffer.from(hashEmbedToken(token));
+    const storedHash = Buffer.from(row.token_hash);
+    if (providedHash.length !== storedHash.length || !crypto.timingSafeEqual(providedHash, storedHash)) {
+      return null;
+    }
     const boundInstanceId = row.report_instance_id;
     if (!boundInstanceId?.trim() || boundInstanceId !== row.current_report_instance_id) {
       return null;
@@ -237,7 +243,6 @@ export class SecurityEngine {
 
     const embed: EmbedLink = {
       id: row.id,
-      token: row.token,
       name: row.name,
       reportId: row.report_id,
       roleId: row.role_id,

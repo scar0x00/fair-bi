@@ -22,6 +22,21 @@ export const lockedDuckDBOptions = {
   max_temp_directory_size: "256MB",
 };
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const EMBED_COLUMNS = `(
+  id VARCHAR PRIMARY KEY,
+  token_hash VARCHAR NOT NULL,
+  name VARCHAR NOT NULL,
+  report_id VARCHAR NOT NULL,
+  report_instance_id VARCHAR,
+  role_id VARCHAR,
+  allow_filters BOOLEAN DEFAULT TRUE,
+  expires_at VARCHAR,
+  created_at VARCHAR NOT NULL
+)`;
+
+function quoteCatalogIdentifier(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
 
 export function sanitizeIdentifier(input: string): string {
   const cleaned = input
@@ -111,7 +126,10 @@ export class FairBIDatabase {
     const metadataPath = this.dbPath === ":memory:" ? ":memory:" : `${this.dbPath}.metadata.duckdb`;
     // Migrate before either runtime connection exists. The analytical connection
     // never attaches the metadata file, including while handling a request.
-    if (metadataPath !== ":memory:") await this.migrateMetadata(metadataPath);
+    if (metadataPath !== ":memory:") {
+      await this.migrateEmbedTokenStorage(metadataPath);
+      await this.migrateMetadata(metadataPath);
+    }
     this.metadataInstance = await DuckDBInstance.create(metadataPath, lockedDuckDBOptions);
     this.metadataConn = await this.metadataInstance.connect();
     await this.initMetadataSchema(this.metadataConn);
@@ -119,6 +137,99 @@ export class FairBIDatabase {
     this.instance = await DuckDBInstance.create(this.dbPath, lockedDuckDBOptions);
     this.conn = await this.instance.connect();
     await this.conn.run("SET lock_configuration = true");
+  }
+
+  private async legacyEmbedColumns(conn: DuckDBConnection, catalog: string): Promise<string[]> {
+    const columns = await conn.runAndReadAll(
+      "SELECT column_name FROM duckdb_columns() WHERE database_name = ? AND schema_name = 'main' AND table_name = '_bi_embeds'",
+      [catalog]
+    );
+    return columns.getRows().map(([column]) => String(column));
+  }
+
+  private async copyLegacyEmbedHashes(
+    conn: DuckDBConnection,
+    source: string,
+    target: string,
+    columns: string[]
+  ) {
+    const instance = columns.includes("report_instance_id") ? "report_instance_id" : "NULL";
+    await conn.run(`
+      INSERT INTO ${target}.main._bi_embeds
+        (id, token_hash, name, report_id, report_instance_id, role_id, allow_filters, expires_at, created_at)
+      SELECT id, sha256(token), name, report_id, ${instance}, role_id, allow_filters, expires_at, created_at
+      FROM ${source}.main._bi_embeds
+      WHERE regexp_full_match(token, 'fbi_[0-9a-f]{32}_[A-Za-z0-9_-]{43}')
+      ON CONFLICT DO NOTHING
+    `);
+  }
+
+  private async migrateEmbedTokenStorage(metadataPath: string) {
+    if (!fs.existsSync(metadataPath)) return;
+    metadataPath = fs.realpathSync(metadataPath);
+    const instance = await DuckDBInstance.create(metadataPath, {
+      ...lockedDuckDBOptions,
+      enable_external_access: "true",
+    });
+    const conn = await instance.connect();
+    let stagingDir: string | undefined;
+    let connClosed = false;
+    let instanceClosed = false;
+    const closeSource = () => {
+      try {
+        if (!connClosed) {
+          connClosed = true;
+          conn.closeSync();
+        }
+      } finally {
+        if (!instanceClosed) {
+          instanceClosed = true;
+          instance.closeSync();
+        }
+      }
+    };
+    try {
+      const [[name]] = (await conn.runAndReadAll("SELECT current_database()")).getRows();
+      const columns = await this.legacyEmbedColumns(conn, String(name));
+      if (!columns.includes("token")) return;
+
+      // Dropping a column can leave its old bytes in DuckDB's free pages.
+      // Build a new file and replace the old one only after the copy commits.
+      stagingDir = fs.mkdtempSync(path.join(path.dirname(metadataPath), ".fair-bi-embed-upgrade-"));
+      const stagedPath = path.join(stagingDir, "metadata.duckdb");
+      const source = quoteCatalogIdentifier(String(name));
+      const target = `bi_embed_upgrade_${randomUUID().replaceAll("-", "")}`;
+      await conn.run(`SET allowed_directories = [${escapeSqlLiteral(stagingDir)}]`);
+      await conn.run("SET enable_external_access = false");
+      await conn.run(`ATTACH ${escapeSqlLiteral(stagedPath)} AS ${target}`);
+      await conn.run(`COPY FROM DATABASE ${source} TO ${target} (SCHEMA)`);
+      const tables = await conn.runAndReadAll(`
+        SELECT schema_name, table_name FROM duckdb_tables()
+        WHERE database_name = ? AND NOT internal
+          AND (schema_name, table_name) <> ('main', '_bi_embeds')
+      `, [name]);
+
+      await conn.run("BEGIN");
+      await conn.run(`DROP TABLE ${target}.main._bi_embeds`);
+      await conn.run(`CREATE TABLE ${target}.main._bi_embeds ${EMBED_COLUMNS}`);
+      for (const [schema, table] of tables.getRows()) {
+        const qualifiedTable = `${quoteCatalogIdentifier(String(schema))}.${quoteCatalogIdentifier(String(table))}`;
+        await conn.run(`INSERT INTO ${target}.${qualifiedTable} SELECT * FROM ${source}.${qualifiedTable}`);
+      }
+      await this.copyLegacyEmbedHashes(conn, source, target, columns);
+      await conn.run("COMMIT");
+      await conn.run(`CHECKPOINT ${target}`);
+      await conn.run(`DETACH ${target}`);
+      await conn.run(`CHECKPOINT ${source}`);
+      fs.chmodSync(stagedPath, fs.statSync(metadataPath).mode & 0o777);
+      // Close the source handle before replacing metadataPath so the swap works
+      // on platforms that lock open files and shutdown cannot touch the new file.
+      closeSource();
+      fs.renameSync(stagedPath, metadataPath);
+    } finally {
+      closeSource();
+      if (stagingDir) fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
   }
 
   private async migrateMetadata(metadataPath: string) {
@@ -140,12 +251,19 @@ export class FairBIDatabase {
       const source = await conn.runAndReadAll("SELECT database_name FROM duckdb_databases() WHERE path = ?", [path.resolve(this.dbPath)]);
       const sourceName = source.getRows()[0]?.[0];
       if (typeof sourceName !== "string") throw new Error("Cannot locate legacy analytical catalog");
-      const sourceCatalog = `"${sourceName.replaceAll('"', '""')}"`;
+      const sourceCatalog = quoteCatalogIdentifier(sourceName);
       const known = await conn.runAndReadAll("SELECT table_name FROM information_schema.tables WHERE table_catalog = 'bi_metadata'");
       const knownTables = new Set(known.getRows().map(([name]) => String(name)));
       const copied = tables.filter((table) => knownTables.has(table));
       await conn.run("BEGIN");
       for (const table of copied) {
+        if (table === "_bi_embeds") {
+          const columns = await this.legacyEmbedColumns(conn, sourceName);
+          if (columns.includes("token")) {
+            await this.copyLegacyEmbedHashes(conn, sourceCatalog, "bi_metadata", columns);
+            continue;
+          }
+        }
         await conn.run(`INSERT INTO bi_metadata.main.${quoteIdent(table)} BY NAME SELECT * FROM ${sourceCatalog}.main.${quoteIdent(table)} ON CONFLICT DO NOTHING`);
       }
       await conn.run("COMMIT");
@@ -432,18 +550,7 @@ export class FairBIDatabase {
         created_at VARCHAR NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS _bi_embeds (
-        id VARCHAR PRIMARY KEY,
-        token VARCHAR NOT NULL UNIQUE,
-        name VARCHAR NOT NULL,
-        report_id VARCHAR NOT NULL,
-        report_instance_id VARCHAR,
-        role_id VARCHAR,
-        allow_filters BOOLEAN DEFAULT TRUE,
-        expires_at VARCHAR,
-        created_at VARCHAR NOT NULL
-      );
-      ALTER TABLE _bi_embeds ADD COLUMN IF NOT EXISTS report_instance_id VARCHAR;
+      CREATE TABLE IF NOT EXISTS _bi_embeds ${EMBED_COLUMNS};
 
       CREATE TABLE IF NOT EXISTS _bi_settings (
         key VARCHAR PRIMARY KEY,
