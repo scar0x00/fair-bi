@@ -73,9 +73,9 @@ Pre-upgrade database files, snapshots and backups can contain plaintext bearer t
 
 ### Connector & alert URLs and backups
 
-Fair BI encrypts all external connector configurations (including URLs, endpoints, S3 URIs, connection strings, headers, and keys) and alert webhook URLs at rest using AES-256-GCM with `FAIR_BI_DATA_KEY`. API and MCP responses return only the redacted origin (without userinfo, paths, query parameters, or fragments) and a presence indicator. `FAIR_BI_DATA_KEY` must be configured before creating or updating any connector or alert webhook URL, and before starting against a metadata database that contains unencrypted legacy entries.
+Fair BI encrypts external connector configurations (including URLs, endpoints, S3 URIs, connection strings, headers, and keys) and alert webhook URLs at rest using AES-256-GCM with `FAIR_BI_DATA_KEY`. API and MCP responses summarize destinations using their scheme, host, port, and a presence indicator. Configure `FAIR_BI_DATA_KEY` before saving a connector or setting a webhook URL, and use the same key on every startup of a workspace with stored credentials. The built-in public exchange-rate connector and alerts without webhooks can run in a local demo without a key. Use an empty `webhookUrl` in `PATCH /api/alerts/:id` to remove a webhook.
 
-When upgrading from an older version, Fair BI encrypts existing plaintext connector configs and alert webhook URLs, scrubs legacy connector error strings, and rewrites the metadata database file to clear freed pages. Because pre-upgrade database files, snapshots, and backups may still retain plaintext URLs or webhook capabilities:
+When upgrading from an older version, the web server and stdio MCP both encrypt legacy destinations, scrub legacy connector errors and MCP audit messages, and rewrite the metadata database file to clear freed pages. When upgrading directly from a single-file workspace, Fair BI also rewrites the analytical file after moving its metadata. Pre-upgrade files, snapshots, backups, and analytical files split by earlier releases may still retain plaintext URLs.
 
 - Restrict access to pre-upgrade database files and backups, and retire them when your retention policy allows.
 - Keep `FAIR_BI_DATA_KEY` stored separately from database backups and back up both `<FAIR_BI_DB_PATH>` and `<FAIR_BI_DB_PATH>.metadata.duckdb` together.

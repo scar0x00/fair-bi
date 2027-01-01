@@ -31,8 +31,8 @@ interface DataExplorerProps {
 }
 
 const CONNECTOR_LABELS: Record<ConnectorType, { label: string; hint: string }> = {
-  postgres: { label: "PostgreSQL (DuckDB Ext)", hint: "postgresql://user:pass@host:5432/db" },
-  mysql: { label: "MySQL (DuckDB Ext)", hint: "host=127.0.0.1 user=root password=... database=app" },
+  postgres: { label: "PostgreSQL", hint: "postgresql://user:pass@host:5432/db" },
+  mysql: { label: "MySQL", hint: "mysql://user:pass@host:3306/db" },
   s3_parquet: { label: "S3 / R2 / MinIO Parquet", hint: "s3://my-bucket/events/*.parquet" },
   parquet_url: { label: "HTTP Parquet URL", hint: "https://example.com/data.parquet" },
   http_json: { label: "REST JSON API", hint: "https://api.example.com/v1/metrics" },
@@ -217,7 +217,7 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
     }
 
     try {
-      await api.createConnector({
+      const { connector } = await api.createConnector({
         name: conName.trim(),
         type: conType,
         targetTable: conTarget.trim() || conName.trim(),
@@ -226,11 +226,10 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
       setConName("");
       setConTarget("");
       setConUrl("");
-      try {
-        await loadConnectors();
-      } catch {
-        // The connector was saved; a list refresh failure should not imply saving failed.
-      }
+      setConEndpoint("");
+      setConAccessKey("");
+      setConSecretKey("");
+      setConnectors((current) => [connector, ...current.filter((item) => item.id !== connector.id)]);
       onNotify("External connector saved");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to save connector"));
@@ -380,6 +379,7 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                   </label>
                   <input
                     value={conUrl}
+                    autoComplete="off"
                     onChange={(e) => setConUrl(e.target.value)}
                     placeholder={CONNECTOR_LABELS[conType].hint}
                     className="w-full rounded-lg border border-[#E4E8E0] bg-[#F8F9F7] px-3 py-1.5 font-mono-code text-[11px]"
@@ -487,20 +487,12 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                         </div>
                         {(() => {
                           const cfg = c.config ?? {};
-                          const origin =
-                            typeof cfg.url === "string"
-                              ? cfg.url
-                              : typeof cfg.endpoint === "string"
-                                ? cfg.endpoint
-                                : typeof cfg.s3Uri === "string"
-                                  ? cfg.s3Uri
-                                  : typeof cfg.connectionOrigin === "string"
-                                    ? cfg.connectionOrigin
-                                    : null;
+                          const origin = [cfg.url, cfg.endpoint, cfg.s3Uri, cfg.connectionOrigin]
+                            .find((value): value is string => typeof value === "string" && value.length > 0);
                           if (!origin && !cfg.hasSecret) return null;
                           return (
                             <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-[#F1F3EE] px-2 py-0.5 font-mono-code text-[10px] text-[#515D54]">
-                              <Lock className="h-2.5 w-2.5 shrink-0 text-[#3B7A57]" />
+                              {Boolean(cfg.hasSecret) && <Lock className="h-2.5 w-2.5 shrink-0 text-[#3B7A57]" />}
                               <span className="truncate">{origin ? `${origin}/•••` : "Encrypted destination"}</span>
                             </div>
                           );

@@ -7,6 +7,7 @@ import { BunQueryEngine } from "./engine/bunQueryEngine";
 import { VisualQueryEngine } from "./engine/visualQueryEngine";
 import { AutomationEngine } from "./engine/automation";
 import { ConnectorEngine } from "./engine/connectors";
+import { migrateOutboundSecrets } from "./engine/outboundSecrets";
 import { SecurityEngine } from "./engine/security";
 import { AskDataEngine, AI_PROVIDER_PRESETS } from "./engine/askDataEngine";
 import { buildLineageGraph, sortQueriesTopologically } from "./engine/lineage";
@@ -76,7 +77,6 @@ export async function createFairBIServer(options?: {
   const config = securityConfig(hostname);
   const tls = resolveTlsConfig(options?.tls);
   const db = new FairBIDatabase(options?.dbPath);
-  await db.init();
   const queryEngine = new BunQueryEngine(db);
   const visualEngine = new VisualQueryEngine(db);
   const automation = new AutomationEngine(db, queryEngine, visualEngine);
@@ -85,14 +85,11 @@ export async function createFairBIServer(options?: {
   const access = new AccessControl(config, security);
   const askData = new AskDataEngine(db, visualEngine);
   try {
-    const migratedConnectors = await connectors.migrateSecrets();
-    const migratedAlerts = await automation.migrateSecrets();
-    await askData.migrateSecrets();
-    if (migratedConnectors || migratedAlerts) {
-      await db.compactMetadata();
-    }
-    await security.revokeStaleEmbeds();
+    await db.init();
     await initializeMcpAudit(db);
+    await askData.migrateSecrets();
+    await migrateOutboundSecrets(db, connectors, automation);
+    await security.revokeStaleEmbeds();
     await db.metadataExec(
       "UPDATE _bi_measures SET expression = ? WHERE id = 'msr_target_attainment' AND expression = ?",
       ['(sum("revenue") / 520000) * 100 > 125 ? 125 : (sum("revenue") / 520000) * 100',

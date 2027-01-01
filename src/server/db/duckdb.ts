@@ -22,6 +22,7 @@ export const lockedDuckDBOptions = {
   max_temp_directory_size: "256MB",
 };
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const LEGACY_OUTBOUND_REWRITE_KEY = "legacy_outbound_storage_rewrite_pending";
 const EMBED_COLUMNS = `(
   id VARCHAR PRIMARY KEY,
   token_hash VARCHAR NOT NULL,
@@ -36,6 +37,46 @@ const EMBED_COLUMNS = `(
 
 function quoteCatalogIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
+}
+
+async function rewriteDuckDBFile(sourcePath: string): Promise<void> {
+  const stagingDir = fs.mkdtempSync(path.join(path.dirname(sourcePath), ".fair-bi-secret-compact-"));
+  try {
+    const stagedPath = path.join(stagingDir, "compacted.duckdb");
+    const instance = await DuckDBInstance.create(sourcePath, {
+      ...lockedDuckDBOptions,
+      enable_external_access: "true",
+    });
+    try {
+      const conn = await instance.connect();
+      try {
+        const [[name]] = (await conn.runAndReadAll("SELECT current_database()")).getRows();
+        const source = quoteCatalogIdentifier(String(name));
+        const target = `bi_secret_compact_${randomUUID().replaceAll("-", "")}`;
+        await conn.run(`SET allowed_directories = [${escapeSqlLiteral(stagingDir)}]`);
+        await conn.run("SET enable_external_access = false");
+        await conn.run(`ATTACH ${escapeSqlLiteral(stagedPath)} AS ${target}`);
+        await conn.run(`COPY FROM DATABASE ${source} TO ${target}`);
+        await conn.run(`CHECKPOINT ${target}`);
+        await conn.run(`DETACH ${target}`);
+        await conn.run(`CHECKPOINT ${source}`);
+      } finally {
+        conn.closeSync();
+      }
+    } finally {
+      instance.closeSync();
+    }
+
+    // Both files must stand alone before the replacement. Leave any pending WAL
+    // with its original file so DuckDB can recover it when reopening.
+    if (fs.existsSync(`${sourcePath}.wal`) || fs.existsSync(`${stagedPath}.wal`)) {
+      throw new Error("Secret storage migration could not checkpoint the DuckDB files.");
+    }
+    fs.chmodSync(stagedPath, 0o600);
+    fs.renameSync(stagedPath, sourcePath);
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
 }
 
 export function sanitizeIdentifier(input: string): string {
@@ -123,18 +164,27 @@ export class FairBIDatabase {
       const dir = path.dirname(this.dbPath);
       fs.mkdirSync(dir, { recursive: true });
     }
-    const metadataPath = this.dbPath === ":memory:" ? ":memory:" : `${this.dbPath}.metadata.duckdb`;
+    let metadataPath = this.dbPath === ":memory:" ? ":memory:" : `${this.dbPath}.metadata.duckdb`;
+    const dataPath = this.dbPath !== ":memory:" && fs.existsSync(this.dbPath) ? fs.realpathSync(this.dbPath) : this.dbPath;
     // Migrate before either runtime connection exists. The analytical connection
     // never attaches the metadata file, including while handling a request.
     if (metadataPath !== ":memory:") {
+      if (fs.existsSync(metadataPath)) metadataPath = fs.realpathSync(metadataPath);
       await this.migrateEmbedTokenStorage(metadataPath);
-      await this.migrateMetadata(metadataPath);
+      await this.migrateMetadata(metadataPath, dataPath);
     }
     this.metadataInstance = await DuckDBInstance.create(metadataPath, lockedDuckDBOptions);
     this.metadataConn = await this.metadataInstance.connect();
     await this.initMetadataSchema(this.metadataConn);
+    if (metadataPath !== ":memory:") {
+      const pending = await this.read(this.metadataConn, "SELECT key FROM _bi_settings WHERE key = ?", [LEGACY_OUTBOUND_REWRITE_KEY]);
+      if (pending.length) {
+        await rewriteDuckDBFile(dataPath);
+        await this.metadataConn.run("DELETE FROM _bi_settings WHERE key = ?", [LEGACY_OUTBOUND_REWRITE_KEY]);
+      }
+    }
     await this.metadataConn.run("SET lock_configuration = true");
-    this.instance = await DuckDBInstance.create(this.dbPath, lockedDuckDBOptions);
+    this.instance = await DuckDBInstance.create(dataPath, lockedDuckDBOptions);
     this.conn = await this.instance.connect();
     await this.conn.run("SET lock_configuration = true");
   }
@@ -234,71 +284,13 @@ export class FairBIDatabase {
 
   async compactMetadata(): Promise<void> {
     if (this.dbPath === ":memory:") return;
-    const rawMetadataPath = `${this.dbPath}.metadata.duckdb`;
-    if (!fs.existsSync(rawMetadataPath)) return;
-    const metadataPath = fs.realpathSync(rawMetadataPath);
     await this.enqueue(async () => {
-      // Close active metadata handles before opening for compaction and renaming.
+      const metadataPath = fs.realpathSync(`${this.dbPath}.metadata.duckdb`);
+      this.metadataConn.closeSync();
+      this.metadataInstance.closeSync();
       try {
-        this.metadataConn?.closeSync();
-      } catch {
-        // ignore
-      }
-      try {
-        this.metadataInstance?.closeSync();
-      } catch {
-        // ignore
-      }
-      const instance = await DuckDBInstance.create(metadataPath, {
-        ...lockedDuckDBOptions,
-        enable_external_access: "true",
-      });
-      const conn = await instance.connect();
-      let stagingDir: string | undefined;
-      let connClosed = false;
-      let instanceClosed = false;
-      const closeSource = () => {
-        try {
-          if (!connClosed) {
-            connClosed = true;
-            conn.closeSync();
-          }
-        } finally {
-          if (!instanceClosed) {
-            instanceClosed = true;
-            instance.closeSync();
-          }
-        }
-      };
-      try {
-        const [[name]] = (await conn.runAndReadAll("SELECT current_database()")).getRows();
-        stagingDir = fs.mkdtempSync(path.join(path.dirname(metadataPath), ".fair-bi-secret-compact-"));
-        const stagedPath = path.join(stagingDir, "metadata.duckdb");
-        const source = quoteCatalogIdentifier(String(name));
-        const target = `bi_secret_compact_${randomUUID().replaceAll("-", "")}`;
-        await conn.run(`SET allowed_directories = [${escapeSqlLiteral(stagingDir)}]`);
-        await conn.run("SET enable_external_access = false");
-        await conn.run(`ATTACH ${escapeSqlLiteral(stagedPath)} AS ${target}`);
-        await conn.run(`COPY FROM DATABASE ${source} TO ${target} (SCHEMA)`);
-        const tables = await conn.runAndReadAll(
-          "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? AND NOT internal",
-          [name]
-        );
-        await conn.run("BEGIN");
-        for (const [schema, table] of tables.getRows()) {
-          const qualifiedTable = `${quoteCatalogIdentifier(String(schema))}.${quoteCatalogIdentifier(String(table))}`;
-          await conn.run(`INSERT INTO ${target}.${qualifiedTable} SELECT * FROM ${source}.${qualifiedTable}`);
-        }
-        await conn.run("COMMIT");
-        await conn.run(`CHECKPOINT ${target}`);
-        await conn.run(`DETACH ${target}`);
-        await conn.run(`CHECKPOINT ${source}`);
-        fs.chmodSync(stagedPath, fs.statSync(metadataPath).mode & 0o777);
-        closeSource();
-        fs.renameSync(stagedPath, metadataPath);
+        await rewriteDuckDBFile(metadataPath);
       } finally {
-        closeSource();
-        if (stagingDir) fs.rmSync(stagingDir, { recursive: true, force: true });
         this.metadataInstance = await DuckDBInstance.create(metadataPath, lockedDuckDBOptions);
         this.metadataConn = await this.metadataInstance.connect();
         await this.metadataConn.run("SET lock_configuration = true");
@@ -306,9 +298,9 @@ export class FairBIDatabase {
     });
   }
 
-  private async migrateMetadata(metadataPath: string) {
-    if (!fs.existsSync(this.dbPath)) return;
-    const instance = await DuckDBInstance.create(this.dbPath, {
+  private async migrateMetadata(metadataPath: string, dataPath: string) {
+    if (!fs.existsSync(dataPath)) return;
+    const instance = await DuckDBInstance.create(dataPath, {
       autoinstall_known_extensions: "false", autoload_known_extensions: "false",
       allow_community_extensions: "false", allow_unsigned_extensions: "false",
     });
@@ -322,7 +314,7 @@ export class FairBIDatabase {
       await conn.run(`ATTACH ${escapeSqlLiteral(path.resolve(metadataPath))} AS bi_metadata`);
       await conn.run("USE bi_metadata");
       await this.initMetadataSchema(conn);
-      const source = await conn.runAndReadAll("SELECT database_name FROM duckdb_databases() WHERE path = ?", [path.resolve(this.dbPath)]);
+      const source = await conn.runAndReadAll("SELECT database_name FROM duckdb_databases() WHERE path = ?", [dataPath]);
       const sourceName = source.getRows()[0]?.[0];
       if (typeof sourceName !== "string") throw new Error("Cannot locate legacy analytical catalog");
       const sourceCatalog = quoteCatalogIdentifier(sourceName);
@@ -339,6 +331,11 @@ export class FairBIDatabase {
           }
         }
         await conn.run(`INSERT INTO bi_metadata.main.${quoteIdent(table)} BY NAME SELECT * FROM ${sourceCatalog}.main.${quoteIdent(table)} ON CONFLICT DO NOTHING`);
+      }
+      if (copied.some((table) => ["_bi_connectors", "_bi_alerts", "_bi_mcp_logs"].includes(table))) {
+        // Make the analytical rewrite retryable if startup stops after dropping the old tables.
+        await conn.run("INSERT OR REPLACE INTO bi_metadata.main._bi_settings VALUES (?, 'true', ?)",
+          [LEGACY_OUTBOUND_REWRITE_KEY, new Date().toISOString()]);
       }
       await conn.run("COMMIT");
       await conn.run("CHECKPOINT bi_metadata");

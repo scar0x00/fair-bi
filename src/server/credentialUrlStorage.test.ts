@@ -1,7 +1,10 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import fs from "node:fs";
+import { chmod, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readRemoteDatabase, readS3Parquet } from "./engine/connectorSources";
@@ -52,6 +55,8 @@ describe("redactOutboundUrl", () => {
     expect(
       redactOutboundUrl("s3://my-private-bucket/prefix/secret/*.parquet")
     ).toBe("s3://my-private-bucket");
+    expect(redactOutboundUrl("HTTPS://user:part@extra@Example.com/hooks/secret")).toBe("https://example.com");
+    expect(redactOutboundUrl("postgresql://user:p%40ss@db.example.test/secret")).toBe("postgresql://db.example.test");
   });
 
   test("handles schemeless endpoints strictly and never leaks invalid strings", () => {
@@ -66,6 +71,8 @@ describe("redactOutboundUrl", () => {
     expect(redactOutboundUrl("javascript:alert(1)")).toBeNull();
     expect(redactOutboundUrl("file:///etc/passwd")).toBeNull();
     expect(redactOutboundUrl("https://user:pass@")).toBeNull();
+    expect(redactOutboundUrl("https://exa\tmple.com/secret")).toBeNull();
+    expect(redactOutboundUrl("postgres://invalid%40host/secret")).toBeNull();
     expect(redactOutboundUrl("")).toBeNull();
   });
 });
@@ -81,9 +88,14 @@ describe("SecretStorage encryption & AAD binding", () => {
     expect(() => storage.open(sealed, "alert:alt_2:webhook_url")).toThrow();
     expect(() => storage.open(sealed, "connector:alt_1")).toThrow();
 
-    const unconfigured = new SecretStorage(undefined);
-    expect(unconfigured.isConfigured).toBe(false);
-    expect(() => unconfigured.seal(secret, "alert:alt_1:webhook_url")).toThrow("FAIR_BI_DATA_KEY");
+    const restore = withEnv({ FAIR_BI_DATA_KEY: undefined });
+    try {
+      const unconfigured = new SecretStorage();
+      expect(unconfigured.isConfigured).toBe(false);
+      expect(() => unconfigured.seal(secret, "alert:alt_1:webhook_url")).toThrow("FAIR_BI_DATA_KEY");
+    } finally {
+      restore();
+    }
   });
 });
 
@@ -95,6 +107,7 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
   let restoreEnv: () => void;
   const receivedPaths: string[] = [];
   const receivedWebhookPayloads: unknown[] = [];
+  const receivedAuthorizations: Array<string | null> = [];
 
   const apiToken = randomKey();
   const mcpToken = randomKey();
@@ -130,6 +143,7 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
           return new Response("ok", { status: 200 });
         }
         if (url.pathname.startsWith("/feed/")) {
+          receivedAuthorizations.push(req.headers.get("authorization"));
           return Response.json([{ region: "EU", revenue: 42 }]);
         }
         return new Response("not found", { status: 404 });
@@ -159,13 +173,17 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
     const feedQueryToken = "FEED_QUERY_SECRET_654";
     const feedUrl = `${mockOrigin}/feed/${feedPathToken}?sig=${feedQueryToken}`;
     const csvSecret = "CSV_PATH_SECRET_321";
+    const authHeader = "Bearer FEED_AUTH_HEADER_SECRET";
+    const parquetSecret = "PARQUET_PATH_SECRET";
+    const s3SessionToken = "S3_SESSION_TOKEN_SECRET";
     const s3EndpointSecret = "S3_KEY_SECRET_111";
     const pgPassword = "PG_PASSWORD_SECRET_222";
     const mysqlPassword = "MYSQL_PASSWORD_SECRET_333";
 
     const specs = [
-      { name: "JSON Feed", type: "http_json", targetTable: "t_json_feed", config: { url: feedUrl, jsonPath: "" } },
+      { name: "JSON Feed", type: "http_json", targetTable: "t_json_feed", config: { url: feedUrl, jsonPath: "", authHeader } },
       { name: "CSV Feed", type: "http_csv", targetTable: "t_csv_feed", config: { url: `https://files.example.test/${csvSecret}/data.csv?token=abc` } },
+      { name: "Parquet Feed", type: "parquet_url", targetTable: "t_parquet_feed", config: { url: `https://files.example.test/${parquetSecret}/data.parquet` } },
       {
         name: "S3 Parquet",
         type: "s3_parquet",
@@ -176,6 +194,7 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
           endpoint: "minio.example.test:9000",
           accessKeyId: "AKIA_TEST",
           secretAccessKey: s3EndpointSecret,
+          sessionToken: s3SessionToken,
         },
       },
       {
@@ -192,12 +211,14 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
       },
     ];
 
+    const secretValues = [feedPathToken, feedQueryToken, authHeader, csvSecret, parquetSecret, s3EndpointSecret,
+      s3SessionToken, pgPassword, mysqlPassword, "AKIA_TEST", "secret-dir", "svc_ro"];
     const createdIds = new Map<string, string>();
     for (const spec of specs) {
       const res = await authFetch("/api/connectors", { method: "POST", body: JSON.stringify(spec) });
       expect(res.status).toBe(201);
       const bodyText = await res.text();
-      for (const secret of [feedPathToken, feedQueryToken, csvSecret, s3EndpointSecret, pgPassword, mysqlPassword, "AKIA_TEST", "secret-dir", "svc_ro"]) {
+      for (const secret of secretValues) {
         expect(bodyText).not.toContain(secret);
       }
       const parsed = JSON.parse(bodyText);
@@ -210,9 +231,14 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
     expect(rawRows.length).toBe(specs.length);
     for (const row of rawRows) {
       expect(row.config_json.startsWith("enc:v1:")).toBe(true);
-      for (const secret of [feedPathToken, feedQueryToken, csvSecret, s3EndpointSecret, pgPassword, mysqlPassword, "open.er-api.com", "private-bucket", "pg.example.test", "mysql.example.test"]) {
+      for (const secret of [...secretValues, "private-bucket", "pg.example.test", "mysql.example.test"]) {
         expect(row.config_json).not.toContain(secret);
       }
+      const storage = new SecretStorage(dataKey);
+      const config = specs.find((spec) => createdIds.get(spec.name) === row.id)!.config;
+      expect(JSON.parse(storage.open(row.config_json, `connector:${row.id}`))).toEqual(config);
+      const other = rawRows.find((candidate) => candidate.id !== row.id)!;
+      expect(() => storage.open(row.config_json, `connector:${other.id}`)).toThrow();
     }
 
     // Verify Postgres/MySQL/S3 redacted summaries
@@ -225,7 +251,8 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
 
     // Verify MCP list_connectors also redacts everything
     const mcpListText = await (await rpc("list_connectors")).text();
-    for (const secret of [feedPathToken, feedQueryToken, csvSecret, s3EndpointSecret, pgPassword, mysqlPassword, "AKIA_TEST", "secret-dir", "svc_ro"]) {
+    for (const secret of secretValues) {
+      expect(listText).not.toContain(secret);
       expect(mcpListText).not.toContain(secret);
     }
 
@@ -237,6 +264,7 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
     expect(syncText).not.toContain(feedPathToken);
     expect(syncText).not.toContain(feedQueryToken);
     expect(receivedPaths).toContain(`/feed/${feedPathToken}?sig=${feedQueryToken}`);
+    expect(receivedAuthorizations).toContain(authHeader);
     expect(await app.db.readOnlySql("SELECT * FROM t_json_feed")).toEqual([{ region: "EU", revenue: "42" }]);
   });
 
@@ -306,12 +334,14 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
     const afterMeta = await app.db.metadataOne<{ webhook_url: string }>("SELECT webhook_url FROM _bi_alerts WHERE id = ?", [created.id]);
     expect(afterMeta?.webhook_url).toBe(rawAlert?.webhook_url);
 
-    // PATCH with redacted placeholder is rejected and preserves secret
-    const patchPlaceholder = await authFetch(`/api/alerts/${created.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ webhookUrl: `${mockOrigin}/•••` }),
-    });
-    expect(patchPlaceholder.status).toBe(400);
+    // PATCH with a literal or encoded redacted placeholder preserves the secret.
+    for (const placeholder of ["•••", "%E2%80%A2%e2%80%a2•"]) {
+      const patchPlaceholder = await authFetch(`/api/alerts/${created.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ webhookUrl: `${mockOrigin}/${placeholder}` }),
+      });
+      expect(patchPlaceholder.status).toBe(400);
+    }
     const afterPlaceholder = await app.db.metadataOne<{ webhook_url: string }>("SELECT webhook_url FROM _bi_alerts WHERE id = ?", [created.id]);
     expect(afterPlaceholder?.webhook_url).toBe(rawAlert?.webhook_url);
 
@@ -335,6 +365,24 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
     expect((await patchClear.json()).alert.hasWebhookUrl).toBe(false);
     const afterClear = await app.db.metadataOne<{ webhook_url: string }>("SELECT webhook_url FROM _bi_alerts WHERE id = ?", [created.id]);
     expect(afterClear?.webhook_url).toBe("");
+
+    await app.automation.updateAlert(created.id, { webhookUrl: rotatedUrl });
+    await Promise.all([
+      app.automation.updateAlert(created.id, { webhookUrl: "" }),
+      app.automation.updateAlert(created.id, { name: "Concurrent rename" }),
+    ]);
+    expect((await app.db.metadataOne("SELECT name, webhook_url FROM _bi_alerts WHERE id = ?", [created.id])))
+      .toEqual({ name: "Concurrent rename", webhook_url: "" });
+  });
+
+  test("requires identical authentication and allowed origins for alert POST and PATCH", async () => {
+    for (const [route, method] of [["/api/alerts", "POST"], ["/api/alerts/alt_unknown", "PATCH"]]) {
+      const body = JSON.stringify({ webhookUrl: "" });
+      const unauthorized = await fetch(base + route, { method, body, headers: { "content-type": "application/json" } });
+      expect(unauthorized.status).toBe(401);
+      const crossOrigin = await authFetch(route, { method, body, headers: { origin: "https://other.example.test" } });
+      expect(crossOrigin.status).toBe(403);
+    }
   });
 
   test("error messages from invalid or unreachable URLs never leak secret paths, query params, or userinfo", async () => {
@@ -346,18 +394,13 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
     const assertions: Array<() => Promise<unknown>> = [
       () => safeFetch(`https://${secretUser}:${secretPass}@nonexistent.invalid/${secretPath}?sig=${secretQuery}`),
       () => safeFetch(`https://nonexistent.invalid/${secretPath}?sig=${secretQuery}`),
-      () => safeFetch(`${mockOrigin}/${secretPath}?sig=${secretQuery}`, { method: "GET" }),
       () => readS3Parquet({ s3Uri: `not-a-uri-${secretPath}?sig=${secretQuery}` }),
       () => readRemoteDatabase("postgres", `postgres://${secretUser}:${secretPass}@nonexistent.invalid:5432/db?sslmode=verify-full`, "SELECT 1", app.db as FairBIDatabase),
     ];
 
     for (const run of assertions) {
-      let caught = "";
-      try {
-        await run();
-      } catch (err) {
-        caught = err instanceof Error ? err.message : String(err);
-      }
+      const caught = await run().then(() => null, (err: Error) => err.message);
+      expect(caught).toBeString();
       for (const secret of [secretPath, secretQuery, secretUser, secretPass]) {
         expect(caught).not.toContain(secret);
       }
@@ -383,6 +426,8 @@ describe("Connector and alert URL protection at rest and in responses (issue #10
       const syncText = await sync.text();
       expect(syncText).not.toContain(secretPath);
       expect(syncText).not.toContain(secretQuery);
+      expect(await app.db.metadataOne("SELECT last_error FROM _bi_connectors WHERE id = ?", [created.connector.id]))
+        .toEqual({ last_error: "Connector sync failed." });
     } finally {
       restorePrivate();
     }
@@ -462,10 +507,59 @@ describe("Missing FAIR_BI_DATA_KEY fail-closed behavior", () => {
       restore();
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });
 
 describe("Plaintext migration & metadata compaction (issue #10)", () => {
+  test("cleans both live files when upgrading a legacy single-file workspace", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "fair-bi-legacy-single-file-"));
+    const dbPath = path.join(dir, "workspace.duckdb");
+    const secret = "LEGACY_SINGLE_FILE_WEBHOOK_SECRET";
+    const restore = withEnv({ FAIR_BI_DATA_KEY: randomKey() });
+    let app: Awaited<ReturnType<typeof createFairBIServer>> | undefined;
+    try {
+      const legacy = await DuckDBInstance.create(dbPath);
+      try {
+        const conn = await legacy.connect();
+        try {
+          await conn.run(`
+            CREATE TABLE _bi_alerts (
+              id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, table_name VARCHAR NOT NULL, field VARCHAR NOT NULL,
+              agg VARCHAR NOT NULL, operator VARCHAR NOT NULL, threshold DOUBLE NOT NULL,
+              webhook_url VARCHAR, created_at VARCHAR NOT NULL
+            );
+          `);
+          await conn.run(
+            "INSERT INTO _bi_alerts VALUES ('alt_old', 'Existing alert', 'metrics', 'i', 'sum', 'gt', 0, ?, '2026-01-01')",
+            [`https://hooks.example.test/${secret}`]
+          );
+          await conn.run("CHECKPOINT");
+          await conn.run("CREATE TABLE metrics AS SELECT i, uuid() AS ref FROM range(50000) t(i)");
+          await conn.run("CHECKPOINT");
+        } finally {
+          conn.closeSync();
+        }
+      } finally {
+        legacy.closeSync();
+      }
+      expect((await readFile(dbPath)).includes(secret)).toBe(true);
+
+      app = await createFairBIServer({ dbPath, port: 0, seed: false, startScheduler: false });
+      expect(await app.db.queryOne("SELECT count(*)::INTEGER AS count FROM metrics")).toEqual({ count: 50000 });
+      expect((await app.automation.listAlerts())[0].webhookOrigin).toBe("https://hooks.example.test");
+      app.stop();
+      app = undefined;
+
+      for (const filename of [dbPath, `${dbPath}.metadata.duckdb`]) {
+        expect((await readFile(filename)).includes(secret)).toBe(false);
+      }
+    } finally {
+      app?.stop();
+      restore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   test("fails closed without key, then migrates plaintext connector & alert URLs, scrubs freed pages, preserves other tables, and is idempotent", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "fair-bi-migrate-urls-"));
     const dbPath = path.join(dir, "workspace.duckdb");
@@ -473,6 +567,7 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
 
     const legacyConnectorSecret = "LEGACY_CONN_PATH_SECRET_AAA111";
     const legacyErrorSecret = "LEGACY_ERROR_LEAK_BBB222";
+    const legacyAuditSecret = "LEGACY_SYNC_AUDIT_ERROR_SECRET";
     const legacyAlertSecret = "LEGACY_ALERT_HOOK_CCC333";
     const legacyAlertQuery = "LEGACY_ALERT_SIG_DDD444";
 
@@ -492,6 +587,10 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
         last_checked_at VARCHAR, last_triggered_at VARCHAR, created_at VARCHAR NOT NULL
       );
       CREATE TABLE _bi_settings (key VARCHAR PRIMARY KEY, value_json VARCHAR NOT NULL, updated_at VARCHAR NOT NULL);
+      CREATE TABLE _bi_mcp_logs (
+        id VARCHAR PRIMARY KEY, tool_name VARCHAR NOT NULL, args_json VARCHAR DEFAULT '{}', status VARCHAR NOT NULL,
+        duration_ms DOUBLE NOT NULL, summary VARCHAR DEFAULT '', executed_at VARCHAR NOT NULL
+      );
       INSERT INTO _bi_connectors VALUES (
         'con_legacy_1', 'Legacy Feed', 'http_json', 'legacy_feed',
         '{"url":"https://api.example.test/secret/${legacyConnectorSecret}"}',
@@ -503,9 +602,16 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
         TRUE, NULL, 'idle', NULL, NULL, '2026-01-01T00:00:00.000Z'
       );
       INSERT INTO _bi_settings VALUES ('keep_me', '{"ok":true}', '2026-01-01T00:00:00.000Z');
+      CREATE SCHEMA extra;
+      CREATE TABLE extra.preserved (id INTEGER PRIMARY KEY, doubled INTEGER GENERATED ALWAYS AS (2 * id));
+      INSERT INTO extra.preserved (id) SELECT i FROM range(51000) AS t(i);
+      CREATE UNIQUE INDEX preserved_idx ON extra.preserved(id);
     `);
+    await seedConn.run("INSERT INTO _bi_mcp_logs VALUES ('legacy_log', 'sync_connector', '{}', 'error', 10, ?, ?)",
+      [`Failed fetching https://api.example.test/${legacyAuditSecret}`, new Date().toISOString()]);
     seedConn.closeSync();
     seedInstance.closeSync();
+    if (process.platform !== "win32") await chmod(metadataPath, 0o644);
 
     const restore = withEnv({
       FAIR_BI_DATA_KEY: undefined,
@@ -520,9 +626,32 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
         createFairBIServer({ dbPath, port: 0, seed: false, startScheduler: false })
       ).rejects.toThrow("FAIR_BI_DATA_KEY");
 
-      // With FAIR_BI_DATA_KEY, migration encrypts, scrubs errors, and compacts metadata file
+      // A replacement failure after committing encrypted values must leave compaction pending.
       const dataKey = randomKey();
       process.env.FAIR_BI_DATA_KEY = dataKey;
+      const rename = spyOn(fs, "renameSync").mockImplementationOnce(() => {
+        throw new Error("Simulated metadata replacement failure");
+      });
+      try {
+        await expect(createFairBIServer({ dbPath, port: 0, seed: false, startScheduler: false }))
+          .rejects.toThrow("Simulated metadata replacement failure");
+      } finally {
+        rename.mockRestore();
+      }
+      expect((await readdir(dir)).some((name) => name.startsWith(".fair-bi-secret-compact-"))).toBe(false);
+      const interrupted = await DuckDBInstance.create(metadataPath);
+      try {
+        const conn = await interrupted.connect();
+        try {
+          const result = await conn.runAndReadAll("SELECT starts_with(webhook_url, 'enc:v1:') FROM _bi_alerts");
+          expect(result.getRows()).toEqual([[true]]);
+        } finally {
+          conn.closeSync();
+        }
+      } finally {
+        interrupted.closeSync();
+      }
+
       app = await createFairBIServer({ dbPath, port: 0, seed: false, startScheduler: false });
 
       const connRow = await app.db.metadataOne<{ config_json: string; last_error: string }>(
@@ -541,6 +670,14 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
         "SELECT value_json FROM _bi_settings WHERE key = 'keep_me'"
       );
       expect(kept?.value_json).toBe('{"ok":true}');
+      expect(await app.db.metadataOne("SELECT summary FROM _bi_mcp_logs WHERE id = 'legacy_log'"))
+        .toEqual({ summary: "Legacy tool call" });
+      expect(await app.db.metadataOne("SELECT count(*)::INTEGER AS count, max(doubled) AS largest FROM extra.preserved"))
+        .toEqual({ count: 51000, largest: 101998 });
+      expect(await app.db.metadataOne("SELECT is_unique FROM duckdb_indexes() WHERE index_name = 'preserved_idx'"))
+        .toEqual({ is_unique: true });
+      await expect(app.db.metadataExec("INSERT INTO extra.preserved (id) VALUES (0)")).rejects.toThrow();
+      if (process.platform !== "win32") expect((await stat(metadataPath)).mode & 0o777).toBe(0o600);
 
       // Redacted API reads still return origin only
       const base = `http://127.0.0.1:${app.server.port}`;
@@ -556,11 +693,12 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
       const firstConnCipher = connRow?.config_json;
       const firstAlertCipher = alertRow?.webhook_url;
       app.stop();
+      expect(await readdir(dir)).not.toContain(path.basename(`${metadataPath}.wal`));
 
       // Raw binary scan of metadata file on disk must contain none of the migrated plaintext secrets
       const diskBytes = await readFile(metadataPath);
       const diskText = diskBytes.toString("latin1");
-      for (const secret of [legacyConnectorSecret, legacyErrorSecret, legacyAlertSecret, legacyAlertQuery]) {
+      for (const secret of [legacyConnectorSecret, legacyErrorSecret, legacyAuditSecret, legacyAlertSecret, legacyAlertQuery]) {
         expect(diskText).not.toContain(secret);
       }
 
@@ -574,10 +712,41 @@ describe("Plaintext migration & metadata compaction (issue #10)", () => {
       );
       expect(connRow2?.config_json).toBe(firstConnCipher);
       expect(alertRow2?.webhook_url).toBe(firstAlertCipher);
+
+      // Stdio upgrades its own legacy webhook rows before answering MCP requests.
+      const stdioSecret = "STDIO_LEGACY_WEBHOOK_SECRET";
+      await app.db.metadataExec(`
+        INSERT INTO _bi_reports (id, name, definition_json, created_at, updated_at, instance_id)
+        VALUES ('fixture', 'Existing workspace', '{}', '2026-01-01', '2026-01-01', 'fixture-instance');
+      `);
+      await app.db.metadataExec(
+        `UPDATE _bi_alerts SET webhook_url = ? WHERE id = 'alt_legacy_1'`,
+        [`https://hooks.example.test/services/${stdioSecret}`]
+      );
+      app.stop();
+      app = undefined;
+      const client = new Client({ name: "credential-storage-test", version: "1" });
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(import.meta.dir, "mcp", "stdio.ts")],
+        env: { FAIR_BI_DB_PATH: dbPath, FAIR_BI_DATA_KEY: dataKey },
+      });
+      try {
+        await client.connect(transport, { timeout: 20_000 });
+        const result = await client.callTool({ name: "manage_alerts_and_schedules", arguments: { action: "list" } });
+        expect(result.isError).not.toBe(true);
+        expect(JSON.stringify(result)).toContain("https://hooks.example.test");
+        expect(JSON.stringify(result)).not.toContain(stdioSecret);
+      } finally {
+        await client.close();
+      }
+      expect((await readFile(metadataPath)).toString("latin1")).not.toContain(stdioSecret);
+      delete process.env.FAIR_BI_DATA_KEY;
+      await expect(createFairBIServer({ dbPath, port: 0, seed: false, startScheduler: false })).rejects.toThrow("FAIR_BI_DATA_KEY");
     } finally {
       app?.stop();
       restore();
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, 40_000);
 });

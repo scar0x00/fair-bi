@@ -16,13 +16,18 @@ export function originList(value = ""): Set<string> {
 }
 
 const ALLOWED_OUTBOUND_PROTOCOLS = new Set(["http:", "https:", "s3:", "postgres:", "postgresql:", "mysql:"]);
+const controlCharacters = /[\u0000-\u001f\u007f]/;
+
+export function hasRedactedUrlPlaceholder(value: string): boolean {
+  return value.replace(/%e2%80%a2/gi, "•").includes("•••");
+}
 
 export function redactOutboundUrl(
   value: string,
   options?: { allowSchemelessHost?: boolean }
 ): string | null {
   const trimmed = value.trim();
-  if (!trimmed) return null;
+  if (!trimmed || controlCharacters.test(value)) return null;
   let candidate = trimmed;
   if (!trimmed.includes("://")) {
     if (!options?.allowSchemelessHost) return null;
@@ -35,7 +40,7 @@ export function redactOutboundUrl(
   } catch {
     return null;
   }
-  if (!ALLOWED_OUTBOUND_PROTOCOLS.has(url.protocol) || !url.hostname || !url.host) {
+  if (!ALLOWED_OUTBOUND_PROTOCOLS.has(url.protocol) || !url.hostname || url.hostname.includes("%")) {
     return null;
   }
   if (!trimmed.includes("://") &&
@@ -49,7 +54,7 @@ export function redactOutboundUrl(
 }
 
 export function outboundUrl(value: string): URL {
-  if (value.includes("•••")) {
+  if (controlCharacters.test(value) || hasRedactedUrlPlaceholder(value)) {
     throw new HttpError(400, "Invalid outbound URL.");
   }
   let url: URL;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { FairBIDatabase, escapeSqlLiteral, sanitizeIdentifier } from "../db/duckdb";
+import { FairBIDatabase, escapeSqlLiteral, sanitizeIdentifier, type MetadataTransaction } from "../db/duckdb";
 import { HttpError } from "../httpError";
 import { BunQueryEngine } from "./bunQueryEngine";
 import { outboundUrl, redactOutboundUrl, safeFetch } from "./safeFetch";
@@ -73,7 +73,7 @@ export class AutomationEngine {
       agg: row.agg,
       operator: row.operator,
       threshold: Number(row.threshold),
-      hasWebhookUrl: Boolean(webhookUrl || (row.webhook_url ?? "")),
+      hasWebhookUrl: Boolean(webhookUrl),
       webhookOrigin: webhookUrl ? redactOutboundUrl(webhookUrl) : null,
       enabled: Boolean(row.enabled),
       lastValue: row.last_value != null ? Number(row.last_value) : null,
@@ -84,13 +84,16 @@ export class AutomationEngine {
     };
   }
 
-  async migrateSecrets(): Promise<boolean> {
-    const rows = await this.db.metadataQuery<AlertRow>("SELECT * FROM _bi_alerts");
+  async migrateSecrets(tx: MetadataTransaction): Promise<boolean> {
+    const rows = await tx.query<Pick<AlertRow, "id" | "webhook_url">>("SELECT id, webhook_url FROM _bi_alerts WHERE webhook_url <> ''");
     let migrated = false;
     for (const row of rows) {
       const raw = row.webhook_url ?? "";
-      if (!raw || this.secrets.encrypted(raw)) continue;
-      await this.db.metadataExec(
+      if (this.secrets.encrypted(raw)) {
+        this.secrets.open(raw, this.webhookContext(row.id));
+        continue;
+      }
+      await tx.exec(
         "UPDATE _bi_alerts SET webhook_url = ? WHERE id = ?",
         [this.secrets.seal(raw, this.webhookContext(row.id)), row.id]
       );
@@ -194,39 +197,19 @@ export class AutomationEngine {
       webhookUrl?: string;
     }
   ): Promise<DataAlert> {
-    const existing = await this.db.metadataOne<AlertRow>("SELECT * FROM _bi_alerts WHERE id = ?", [id]);
-    if (!existing) throw new HttpError(404, "Alert not found.");
-
-    let nextStoredWebhook = existing.webhook_url ?? "";
-    let nextDecryptedWebhook: string;
-    if (input.webhookUrl === undefined) {
-      nextDecryptedWebhook = this.readWebhookUrl(existing);
-    } else {
-      const trimmed = input.webhookUrl.trim();
-      if (!trimmed) {
-        nextStoredWebhook = "";
-        nextDecryptedWebhook = "";
-      } else {
-        outboundUrl(trimmed);
-        nextStoredWebhook = this.secrets.seal(trimmed, this.webhookContext(id));
-        nextDecryptedWebhook = trimmed;
-      }
-    }
-
-    const updated: AlertRow = {
-      ...existing,
-      name: input.name ?? existing.name,
-      operator: input.operator ?? existing.operator,
-      threshold: input.threshold ?? existing.threshold,
-      enabled: input.enabled ?? existing.enabled,
-      webhook_url: nextStoredWebhook,
-    };
-
-    await this.db.metadataExec(
-      "UPDATE _bi_alerts SET name = ?, operator = ?, threshold = ?, enabled = ?, webhook_url = ? WHERE id = ?",
-      [updated.name, updated.operator, Number(updated.threshold), Boolean(updated.enabled), nextStoredWebhook, id]
-    );
-    return this.formatAlert(updated, nextDecryptedWebhook);
+    const webhookUrl = input.webhookUrl?.trim();
+    if (webhookUrl) outboundUrl(webhookUrl);
+    return this.db.metadataTransaction(async (tx) => {
+      const storedWebhook = webhookUrl ? this.secrets.seal(webhookUrl, this.webhookContext(id)) : webhookUrl ?? null;
+      const updated = await tx.one<AlertRow>(
+        `UPDATE _bi_alerts SET name = COALESCE(?, name), operator = COALESCE(?, operator),
+          threshold = COALESCE(?, threshold), enabled = COALESCE(?, enabled), webhook_url = COALESCE(?, webhook_url)
+         WHERE id = ? RETURNING *`,
+        [input.name ?? null, input.operator ?? null, input.threshold ?? null, input.enabled ?? null, storedWebhook, id]
+      );
+      if (!updated) throw new HttpError(404, "Alert not found.");
+      return this.formatAlert(updated, webhookUrl ?? this.readWebhookUrl(updated));
+    });
   }
 
   private async evaluateAlertRow(row: AlertRow): Promise<DataAlert> {

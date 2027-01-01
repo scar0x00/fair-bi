@@ -31,7 +31,7 @@ export class SecretStorage {
   }
 
   open(value: string, context: string): string {
-    if (!this.encrypted(value) || !this.key) throw new Error("Credential storage key is unavailable.");
+    if (!this.encrypted(value) || !this.key) throw new Error("Stored credentials require FAIR_BI_DATA_KEY.");
     const bytes = Buffer.from(value.slice(prefix.length), "base64url");
     const cipher = createDecipheriv("aes-256-gcm", this.key, bytes.subarray(0, 12));
     cipher.setAAD(Buffer.from(context));

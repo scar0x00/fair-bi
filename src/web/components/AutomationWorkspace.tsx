@@ -82,6 +82,11 @@ export function AutomationWorkspace({
   const [editingAlertId, setEditingAlertId] = useState<string | null>(null);
   const [editingWebhook, setEditingWebhook] = useState("");
   const [savingAlertId, setSavingAlertId] = useState<string | null>(null);
+  const selectedDataset = datasets.find((d) => d.name === altTable) ?? datasets[0];
+  const alertFields = altAgg === "measure"
+    ? measures.filter((m) => m.tableName === selectedDataset?.name).map((m) => ({ value: m.id, label: m.name }))
+    : (selectedDataset?.columns ?? []).map((c) => ({ value: c.name, label: c.name }));
+  const selectedAlertField = alertFields.find((field) => field.value === altField) ?? alertFields[0];
 
   const load = async () => {
     const [sRes, aRes] = await Promise.all([api.listSchedules(), api.listAlerts()]);
@@ -143,13 +148,13 @@ export function AutomationWorkspace({
   };
 
   const handleAddAlert = async () => {
-    if (creatingAlert || !altName.trim() || !altTable || !altField) return;
+    if (creatingAlert || !altName.trim() || !selectedDataset || !selectedAlertField) return;
     setCreatingAlert(true);
     try {
       await api.createAlert({
         name: altName.trim(),
-        tableName: altTable,
-        field: altField,
+        tableName: selectedDataset.name,
+        field: selectedAlertField.value,
         agg: altAgg,
         operator: altOp,
         threshold: Number(altThreshold),
@@ -194,10 +199,12 @@ export function AutomationWorkspace({
     if (savingAlertId) return;
     setSavingAlertId(id);
     try {
-      await api.updateAlert(id, { webhookUrl });
+      const { alert } = await api.updateAlert(id, { webhookUrl });
+      setAlerts((current) => current.map((item) => item.id === id
+        ? { ...item, webhookOrigin: alert.webhookOrigin, hasWebhookUrl: alert.hasWebhookUrl }
+        : item));
       setEditingAlertId(null);
       setEditingWebhook("");
-      await refreshAfterMutation();
       onNotify(webhookUrl ? "Updated encrypted alert webhook" : "Removed alert webhook");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to update alert webhook"));
@@ -205,9 +212,6 @@ export function AutomationWorkspace({
       setSavingAlertId(null);
     }
   };
-
-  const selectedDataset = datasets.find((d) => d.name === altTable);
-  const tableMeasures = measures.filter((m) => m.tableName === altTable);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -382,15 +386,15 @@ export function AutomationWorkspace({
             />
             <div className="grid grid-cols-3 gap-2">
               <select
-                value={altTable}
+                value={selectedDataset?.name ?? ""}
+                disabled={!selectedDataset}
                 onChange={(e) => {
-                  const t = e.target.value;
-                  setAltTable(t);
-                  const ds = datasets.find((d) => d.name === t);
-                  setAltField(ds?.columns[0]?.name ?? "");
+                  setAltTable(e.target.value);
+                  setAltField("");
                 }}
                 className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
               >
+                {!selectedDataset && <option value="">No datasets available</option>}
                 {datasets.map((d) => (
                   <option key={d.name} value={d.name}>
                     {d.name}
@@ -399,13 +403,7 @@ export function AutomationWorkspace({
               </select>
               <select
                 value={altAgg}
-                onChange={(e) => {
-                  const nextAgg = e.target.value as AggregationType;
-                  setAltAgg(nextAgg);
-                  if (nextAgg === "measure" && tableMeasures[0]) {
-                    setAltField(tableMeasures[0].id);
-                  }
-                }}
+                onChange={(e) => setAltAgg(e.target.value as AggregationType)}
                 className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
               >
                 <option value="sum">SUM</option>
@@ -414,21 +412,15 @@ export function AutomationWorkspace({
                 <option value="measure">TS Measure</option>
               </select>
               <select
-                value={altField}
+                value={selectedAlertField?.value ?? ""}
+                disabled={!selectedAlertField}
                 onChange={(e) => setAltField(e.target.value)}
                 className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
               >
-                {altAgg === "measure"
-                  ? (tableMeasures.length ? tableMeasures : measures).map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))
-                  : (selectedDataset?.columns ?? []).map((c) => (
-                      <option key={c.name} value={c.name}>
-                        {c.name}
-                      </option>
-                    ))}
+                {!selectedAlertField && <option value="">No fields available</option>}
+                {alertFields.map((field) => (
+                  <option key={field.value} value={field.value}>{field.label}</option>
+                ))}
               </select>
             </div>
             <div className="flex gap-2">
@@ -452,13 +444,14 @@ export function AutomationWorkspace({
               />
               <input
                 value={altWebhook}
+                autoComplete="off"
                 onChange={(e) => setAltWebhook(e.target.value)}
                 placeholder="Webhook URL (optional)"
                 className="min-w-0 flex-1 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
               />
               <button
                 type="button"
-                disabled={creatingAlert}
+                disabled={creatingAlert || !selectedAlertField || !altName.trim()}
                 onClick={handleAddAlert}
                 className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
               >
@@ -509,6 +502,7 @@ export function AutomationWorkspace({
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
+                      disabled={savingAlertId !== null}
                       onClick={() => {
                         if (editingAlertId === a.id) {
                           setEditingAlertId(null);
@@ -526,6 +520,7 @@ export function AutomationWorkspace({
                     </button>
                     <button
                       type="button"
+                      disabled={savingAlertId === a.id}
                       onClick={() => handleDeleteAlert(a.id)}
                       className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
                       title="Delete alert"
@@ -539,6 +534,9 @@ export function AutomationWorkspace({
                   <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-[#E4E8E0] bg-[#FAFBF9] p-2.5 text-[12px]">
                     <input
                       value={editingWebhook}
+                      autoComplete="off"
+                      disabled={savingAlertId === a.id}
+                      aria-label="New webhook URL"
                       onChange={(e) => setEditingWebhook(e.target.value)}
                       placeholder={
                         a.hasWebhookUrl
@@ -567,6 +565,7 @@ export function AutomationWorkspace({
                     )}
                     <button
                       type="button"
+                      disabled={savingAlertId === a.id}
                       onClick={() => {
                         setEditingAlertId(null);
                         setEditingWebhook("");
