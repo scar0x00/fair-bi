@@ -10,7 +10,8 @@ interface AskDataBarProps {
   pageId: string;
   activeRoleId: string | null;
   measures: Measure[];
-  onPinVisual: (visual: VisualConfig) => void;
+  canManage: boolean;
+  onPinVisual?: (visual: VisualConfig) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -22,7 +23,7 @@ const SUGGESTIONS = [
   "What is our gross margin?",
 ];
 
-export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNotify }: AskDataBarProps) {
+export function AskDataBar({ pageId, activeRoleId, measures, canManage, onPinVisual, onNotify }: AskDataBarProps) {
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
   const [result, setResult] = useState<AskDataResponse | null>(null);
@@ -36,6 +37,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
   const [savingCfg, setSavingCfg] = useState(false);
 
   useEffect(() => {
+    if (!canManage) return;
     api
       .getAiSettings()
       .then((res) => {
@@ -46,7 +48,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
         setModel(res.settings.model);
       })
       .catch(() => {});
-  }, []);
+  }, [canManage]);
 
   const submitQuestion = async (qText?: string) => {
     const q = (qText ?? question).trim();
@@ -110,7 +112,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
           </button>
         </form>
 
-        <button
+        {canManage && <button
           type="button"
           onClick={() => setShowConfig((v) => !v)}
           title="Configure LiteLLM / OpenAI / Anthropic / Gemini / Ollama"
@@ -126,7 +128,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
               ? `${presets?.[settings.provider]?.label ?? settings.provider}`
               : "AI Setup"}
           </span>
-        </button>
+        </button>}
       </div>
 
       {/* Quick Prompts (horizontally scrollable on phone) */}
@@ -247,7 +249,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
               <p className="mt-1.5 text-[13px] font-medium text-[#111813]">{result.answer}</p>
             </div>
             <div className="flex items-center gap-1.5">
-              <button
+              {onPinVisual && <button
                 type="button"
                 onClick={() => {
                   onPinVisual({ ...result.visual, pageId });
@@ -258,7 +260,7 @@ export function AskDataBar({ pageId, activeRoleId, measures, onPinVisual, onNoti
                 className="inline-flex items-center gap-1.5 rounded-full bg-[#9FE870] px-3.5 py-1.5 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D]"
               >
                 <Pin className="h-3.5 w-3.5" /> Pin to Report
-              </button>
+              </button>}
               <button
                 type="button"
                 onClick={() => setResult(null)}

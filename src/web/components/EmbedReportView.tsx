@@ -30,18 +30,18 @@ export function EmbedReportView({ token }: { token: string }) {
   const activePage = report?.pages.find((p) => p.id === activePageId) ?? report?.pages[0];
 
   useEffect(() => {
-    if (!activePage) return;
+    if (!activePage || !embed?.allowFilters) return;
     Promise.all(
       activePage.slicers.map(async (s) => {
         try {
-          const { values } = await api.getSlicerValues(s.tableName, s.column, { embedToken: token });
+          const { values } = await api.getEmbedSlicerValues(s.id, token);
           return [s.id, values] as const;
         } catch {
           return [s.id, []] as const;
         }
       })
     ).then((entries) => setSlicerOptions(Object.fromEntries(entries)));
-  }, [activePage?.id, token]);
+  }, [activePage, token, embed?.allowFilters]);
 
   if (error) {
     return (
@@ -101,7 +101,7 @@ export function EmbedReportView({ token }: { token: string }) {
             <button
               key={p.id}
               type="button"
-              onClick={() => setActivePageId(p.id)}
+              onClick={() => { setActivePageId(p.id); setFilters([]); }}
               className={`rounded-full px-3 py-1 text-[12px] font-semibold ${
                 p.id === activePage.id ? "bg-[#111813] text-white" : "bg-[#F1F3EE] text-[#515D54]"
               }`}

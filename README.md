@@ -5,61 +5,57 @@ Open-source web Business Intelligence studio built as a modern Power BI alternat
 ## Key Features
 
 - **Report Canvas (Apache ECharts):** Multi-page interactive dashboards with 15 visual types (KPI tiles, Line, Area, Column, Bar, Stacked Bar, Combo, Donut, Pie, Treemap, Funnel, Scatter, Heatmap, Gauge, and interactive Data Tables), live cross-filtering across visuals, pill slicers, Focus Mode, CSV/PNG export, and JSON report import/export.
-- **TypeScript Query Studio (Bun Runtime):** Author data transformations, joins, window calculations, and web connectors in TypeScript using the built-in `ctx` SDK (`ctx.table()`, `ctx.df()`, `ctx.fetchJson()`, `ctx.math`, `ctx.date`, `ctx.params`). Every query executes inside an isolated Bun runtime and persists strongly typed results directly into **DuckDB**.
-- **DuckDB Persistence Layer:** All query results, uploaded CSV/JSON datasets, query run telemetry, relationships, measures, and report definitions persist in a single DuckDB database file (`FAIR_BI_DB_PATH`).
+- **TypeScript Query Studio:** Author data transformations, joins, window calculations, and web connectors in TypeScript using the built-in `ctx` SDK (`ctx.table()`, `ctx.df()`, `ctx.fetchJson()`, `ctx.math`, `ctx.date`, `ctx.params`). QuickJS executes queries in a bounded WebAssembly runtime and persists typed results in DuckDB.
+- **DuckDB Persistence Layer:** Query results and uploads persist at `FAIR_BI_DB_PATH`. Fair BI stores application metadata in the adjacent `.metadata.duckdb` file.
 - **Data Explorer & Profiler:** Browse every persisted DuckDB table with instant column profiling (distinct count, null count, min/max/avg), full-text search, sorting, pagination, CSV/JSON upload, and export.
 - **Semantic Model & Data Lineage:** Interactive visual ER diagram to link tables (`1:N`, `N:1`, `1:1`) for model-wide cross-filtering, automatic end-to-end **Data Lineage DAG** (`Sources → Bun TS Queries → DuckDB Tables → Measures → Reports`), topological refresh ordering, and reusable TypeScript/DuckDB calculated measures.
 - **Built-in MCP Server (`/mcp` + stdio):** Full Model Context Protocol server (22 tools, 3 resources, 2 agent playbooks) over Streamable HTTP (`/mcp`) and local stdio (`bun run mcp:stdio`), complete with an in-browser MCP Tool Playground and live Agent Audit Log.
 - **External Data Connectors:** Sync PostgreSQL, MySQL, S3 / Cloudflare R2 / MinIO Parquet, HTTP Parquet URLs, REST JSON APIs, and remote CSVs straight into DuckDB tables.
 - **RBAC, Row-Level Security (RLS) & Signed Embeds:** Server-enforced row filters per role with "View As" preview and HMAC-signed read-only `/embed/:token` URLs & `<iframe>` snippets.
-- **Natural-Language Ask Data (LiteLLM & Multi-Provider):** Ask plain-English questions and pin generated ECharts visuals directly to any report page. Supports LiteLLM Proxy (`docker compose --profile litellm up -d`), OpenRouter, OpenAI, Google Gemini, Anthropic, Ollama, plus a zero-key built-in DuckDB NL engine.
+- **Natural-Language Ask Data (LiteLLM & Multi-Provider):** Ask plain-English questions and pin generated ECharts visuals directly to any report page. Supports LiteLLM Proxy, OpenRouter, OpenAI, Google Gemini, Anthropic, Ollama, plus a zero-key built-in DuckDB NL engine.
 - **Bookmarks, Schedules, Threshold Alerts & Command Palette (`⌘K`):** Save and switch filter views, schedule recurring Bun TS query refreshes, configure KPI threshold alerts with webhook notifications, and navigate anything with `Cmd+K` / `Ctrl+K`.
 
-## Connect AI Agents via MCP
+## Run with Docker
 
-Streamable HTTP (works directly against your Docker container or Tailscale instance):
-
-```json
-{
-  "mcpServers": {
-    "fair-bi": {
-      "type": "streamable-http",
-      "url": "http://localhost:3000/mcp"
-    }
-  }
-}
-```
-
-Set `FAIR_BI_MCP_TOKEN` to require `Authorization: Bearer <token>` on `/mcp`. For local stdio agents, run `bun run mcp:stdio`.
-
-## Run with Docker (Recommended)
+Copy `.env.example` to `.env`. Generate a distinct value for each of the four fields with `openssl rand -hex 32`. Keep a secure copy of the data key and embed signing secret for use when restoring the database.
 
 ```bash
 docker compose up -d --build
 ```
 
-Then open **http://localhost:3000**. Query outputs and reports persist in the `fair-bi-data` Docker volume (`/data/fair-bi.duckdb`).
+Open **http://localhost:3000** and sign in with `FAIR_BI_API_TOKEN`. The application publishes that port on IPv4 loopback. Compose persists both database files in the `fair-bi-data` volume.
 
-Or run directly with `docker`:
+The optional LiteLLM profile runs on a private Compose network without a published port or internet egress. To enable it, set `FAIR_BI_LITELLM_MASTER_KEY` to `sk-` followed by a new 64-character hexadecimal secret. Set `FAIR_BI_AI_API_KEY` to the credential Fair BI should use with the sidecar, then run `docker compose --profile litellm up -d`. To use a hosted AI provider, configure its HTTPS endpoint directly in Fair BI or configure a separately operated HTTPS LiteLLM gateway.
 
-```bash
-docker build -t fair-bi .
-docker run -d -p 3000:3000 -v fair-bi-data:/data --name fair-bi fair-bi
-```
-
-## Run Locally with Bun
+## Run locally with Bun
 
 ```bash
-bun install
+bun install --frozen-lockfile
 bun run build
 bun run start
 ```
 
-For hot-reloading development (Bun API on `:3000` + Vite on `:5173`):
+The default development server binds to `127.0.0.1:3000`. Run `bun run dev` to use the Vite interface on `127.0.0.1:5173`. For a single-user local development session, Fair BI accepts loopback API and MCP clients without credentials when authentication is unconfigured. Use `FAIR_BI_API_TOKEN`, `FAIR_BI_MCP_TOKEN`, and `FAIR_BI_EMBED_SECRET` for production, a non-loopback bind, or a reverse-proxied deployment. Use independent random values of at least 32 characters.
 
-```bash
-bun run dev
-```
+Set `FAIR_BI_PUBLIC_ORIGIN` to the browser-visible HTTPS origin when a trusted proxy terminates TLS. The proxy should preserve the public host and set `X-Forwarded-Proto: https`. Use `FAIR_BI_ALLOWED_ORIGINS` for additional browser origins and `FAIR_BI_EMBED_FRAME_ORIGINS` for sites that may frame shared reports. Both accept comma-separated exact origins with no trailing slash. A shared report remains available as a standalone URL.
+
+## Workspace access and MCP
+
+The workspace token grants full Studio and REST access. REST clients can send it as `Authorization: Bearer <token>`. Browser sign-in exchanges it for an eight-hour HTTP-only session.
+
+In Governance, create a role with row rules, then configure `FAIR_BI_ROLE_TOKENS` as a JSON object that maps role IDs to unique random tokens of at least 32 characters. Restart Fair BI to load it. Scoped credentials can read reports and query data through their row rules. Editors and scoped admins can also manage bookmarks for their role. The workspace administrator manages data, authored reports, model definitions and sharing. **View as role** is a preview for the workspace administrator.
+
+For Streamable HTTP, configure the MCP client with the `/mcp` URL and an `Authorization: Bearer <token>` header. Use a role token for scoped report, visual and Ask Data tools. `FAIR_BI_MCP_TOKEN` grants full workspace access to the MCP client. For a local stdio agent running as the operator, run `bun run mcp:stdio` with the same database and security settings. Stop the web server first when both processes use the same DuckDB files.
+
+## Upgrade an existing workspace
+
+1. Stop the API, scheduler and stdio MCP processes. Back up the existing database and any adjacent metadata file. On an existing Compose volume, ensure the application user `bun` owns the files and can write to `/data`.
+2. Set `FAIR_BI_DATA_KEY` to a 64-character hexadecimal key before startup if the workspace already stores AI or connector credentials. Fair BI copies legacy metadata into `<FAIR_BI_DB_PATH>.metadata.duckdb` and converts stored credentials to AES-256-GCM. Protect backups and rotate old credentials because an older file or backup can retain their plaintext. Keep the data key outside the database and store both files together when taking a backup.
+3. Reissue embed links from Governance. Older signatures and the original demo link are revoked. A role-backed embed requires an explicit rule on each queried table or a matching active one-hop relationship. An unconfigured development signing key is generated anew at startup.
+4. Review existing TypeScript measures before using them in reports or alerts. Use numeric and string constants, arithmetic, comparisons, ternaries, and the helpers `sum`, `avg`, `min`, `max`, `count`, and `countDistinct`. DuckDB measures support aggregate calls and a bounded set of scalar helpers including `NULLIF`, `COALESCE`, `ROUND`, and `ABS`.
+5. Review outbound destinations. HTTP/HTTPS connectors, S3 endpoints, AI providers, and alert webhooks use HTTPS with certificate verification. A trusted private origin can be added explicitly in `FAIR_BI_OUTBOUND_PRIVATE_ORIGINS`, which also permits HTTP for that origin. Database connectors use a PostgreSQL or MySQL URI with a database name, verified TLS, a read-only remote user and a single SELECT query. Set `FAIR_BI_DB_CONNECTOR_HOSTS` to exact comma-separated `hostname:port` values for trusted private DBs. S3 supports individual Parquet objects or a bounded `prefix/*.parquet` listing.
+
+CSV, JSON, and Parquet imports support up to 50,000 rows and 16 MiB per import. Dataset exports stream up to 50,000 rows. Use the report table visual for paged exploration of larger pre-existing tables.
 
 ## Writing TypeScript Queries
 
@@ -79,4 +75,4 @@ export default async function query(ctx: QueryContext) {
 }
 ```
 
-Clicking **Run in Bun & Persist** executes the module in an isolated Bun subprocess and materializes the result as a real DuckDB table immediately available to all visuals and downstream queries.
+**Run in Bun & Persist** executes the query in QuickJS and materializes the result in DuckDB. The sandbox can load the Fair BI query SDK. Use `ctx.table()`, `ctx.df()`, or `ctx.sql()` to read analytical data. For HTTP JSON, configure exact `FAIR_BI_TS_FETCH_ORIGINS` and use `ctx.fetchJson(url)` for a bounded GET. The sandbox caps memory, execution time, output and concurrent runs.

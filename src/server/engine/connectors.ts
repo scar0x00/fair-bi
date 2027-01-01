@@ -1,265 +1,191 @@
-import crypto from "node:crypto";
-import { FairBIDatabase, escapeSqlLiteral, quoteIdent, sanitizeIdentifier } from "../db/duckdb";
-import type { ConnectorType, DataConnector, TableColumn } from "@shared/types";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import { FairBIDatabase, sanitizeIdentifier } from "../db/duckdb";
+import { HttpError } from "../httpError";
+import { importRows, parseInput } from "../schemas";
+import { safeFetch, outboundUrl } from "./safeFetch";
+import { SecretStorage } from "./secretStorage";
+import { readRemoteDatabase, readS3Parquet } from "./connectorSources";
+import type { ConnectorType, DataConnector } from "@shared/types";
 
-function extractJsonPath(data: unknown, dotPath?: string): unknown {
-  if (!dotPath || !dotPath.trim()) return data;
-  let cur: unknown = data;
-  for (const seg of dotPath.trim().split(".")) {
-    if (cur && typeof cur === "object" && seg in (cur as Record<string, unknown>)) {
-      cur = (cur as Record<string, unknown>)[seg];
-    } else {
-      return undefined;
-    }
-  }
-  return cur;
+const location = z.string().trim().min(1).max(2048);
+const credential = z.string().min(1).max(4096);
+const configSchemas = {
+  http_json: z.object({ url: location, jsonPath: z.string().max(512).optional(), authHeader: credential.optional() }).strict(),
+  http_csv: z.object({ url: location }).strict(),
+  parquet_url: z.object({ url: location }).strict(),
+  s3_parquet: z.object({
+    s3Uri: location, region: z.string().regex(/^[a-z0-9-]{1,64}$/).optional(), endpoint: location.optional(),
+    accessKeyId: credential.optional(), secretAccessKey: credential.optional(), sessionToken: credential.optional(),
+  }).strict(),
+  postgres: z.object({ connectionString: location, query: z.string().trim().min(1).max(16_384) }).strict(),
+  mysql: z.object({ connectionString: location, query: z.string().trim().min(1).max(16_384) }).strict(),
+};
+
+const opaque = /secret|token|password|key|auth|connection/i;
+
+function hasSecrets(config: Record<string, unknown>) {
+  return Object.entries(config).some(([key, value]) => {
+    if (opaque.test(key)) return Boolean(value);
+    if (!["url", "endpoint", "s3Uri"].includes(key) || typeof value !== "string") return false;
+    let url: URL;
+    try { url = new URL(value.includes("://") ? value : `https://${value}`); } catch { return true; }
+    return Boolean(url.username || url.password || url.search);
+  });
 }
 
+export function extractJsonPath(data: unknown, dotPath?: string): unknown {
+  let current = data;
+  for (const part of (dotPath ?? "").split(".").filter(Boolean)) {
+    if (["__proto__", "constructor", "prototype"].includes(part) ||
+        !current || typeof current !== "object" || !Object.hasOwn(current, part)) return undefined;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
+}
+
+function publicConfig(config: Record<string, unknown>) {
+  const safe: Record<string, unknown> = { hasSecret: hasSecrets(config) };
+  for (const key of ["url", "jsonPath", "s3Uri", "region", "endpoint"]) {
+    const value = config[key];
+    if (typeof value !== "string") continue;
+    if (["url", "endpoint", "s3Uri"].includes(key)) {
+      try {
+        const url = new URL(value.includes("://") ? value : `https://${value}`);
+        safe[key] = `${url.protocol}//${url.host}`;
+      } catch {
+        // Legacy connector locations may no longer be valid.
+      }
+    } else {
+      safe[key] = value;
+    }
+  }
+  return safe;
+}
+
+type ConnectorRow = {
+  id: string;
+  name: string;
+  type: ConnectorType;
+  target_table: string;
+  config_json: string;
+  last_sync_at: string | null;
+  last_row_count: number | null;
+  last_status: DataConnector["lastStatus"];
+  created_at: string;
+};
+
 export class ConnectorEngine {
+  private readonly secrets = new SecretStorage();
+  private readonly running = new Set<string>();
+
   constructor(private db: FairBIDatabase) {}
 
-  async listConnectors(): Promise<DataConnector[]> {
-    const rows = await this.db.query<{
-      id: string;
-      name: string;
-      type: ConnectorType;
-      target_table: string;
-      config_json: string;
-      last_sync_at: string | null;
-      last_row_count: number | null;
-      last_status: "idle" | "success" | "error";
-      last_error: string | null;
-      created_at: string;
-    }>(`SELECT * FROM _bi_connectors ORDER BY created_at DESC`);
-
-    return rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      type: r.type,
-      targetTable: r.target_table,
-      config: JSON.parse(r.config_json || "{}"),
-      lastSyncAt: r.last_sync_at,
-      lastRowCount: r.last_row_count != null ? Number(r.last_row_count) : null,
-      lastStatus: r.last_status ?? "idle",
-      lastError: r.last_error,
-      createdAt: r.created_at,
-    }));
+  private readConfig(row: ConnectorRow) {
+    const text = this.secrets.encrypted(row.config_json)
+      ? this.secrets.open(row.config_json, `connector:${row.id}`) : row.config_json;
+    return JSON.parse(text) as Record<string, unknown>;
   }
 
-  async createConnector(input: {
-    name: string;
-    type: ConnectorType;
-    targetTable: string;
-    config: Record<string, unknown>;
-  }): Promise<DataConnector> {
-    const id = `con_${crypto.randomUUID().slice(0, 8)}`;
-    const now = new Date().toISOString();
-    const safeTarget = sanitizeIdentifier(input.targetTable || input.name);
-
-    await this.db.exec(`
-      INSERT INTO _bi_connectors (id, name, type, target_table, config_json, last_status, created_at)
-      VALUES (
-        ${escapeSqlLiteral(id)},
-        ${escapeSqlLiteral(input.name.trim())},
-        ${escapeSqlLiteral(input.type)},
-        ${escapeSqlLiteral(safeTarget)},
-        ${escapeSqlLiteral(JSON.stringify(input.config ?? {}))},
-        'idle',
-        ${escapeSqlLiteral(now)}
-      )
-    `);
-
+  private format(row: ConnectorRow, config: Record<string, unknown>): DataConnector {
     return {
-      id,
-      name: input.name.trim(),
-      type: input.type,
-      targetTable: safeTarget,
-      config: input.config ?? {},
-      lastSyncAt: null,
-      lastRowCount: null,
-      lastStatus: "idle",
-      lastError: null,
-      createdAt: now,
+      id: row.id, name: row.name, type: row.type, targetTable: row.target_table, config: publicConfig(config),
+      lastSyncAt: row.last_sync_at, lastRowCount: row.last_row_count == null ? null : Number(row.last_row_count),
+      lastStatus: row.last_status, lastError: row.last_status === "error" ? "Connector sync failed." : null,
+      createdAt: row.created_at,
     };
   }
 
-  async deleteConnector(id: string): Promise<void> {
-    await this.db.exec(`DELETE FROM _bi_connectors WHERE id = ${escapeSqlLiteral(id)}`);
-  }
-
-  async syncConnector(id: string): Promise<{
-    connector: DataConnector;
-    rowCount: number;
-    columns: TableColumn[];
-    durationMs: number;
-  }> {
-    const all = await this.listConnectors();
-    const conn = all.find((c) => c.id === id);
-    if (!conn) throw new Error(`Connector not found: ${id}`);
-
-    const start = performance.now();
-    const now = new Date().toISOString();
-    const safeTable = sanitizeIdentifier(conn.targetTable);
-    const qTable = quoteIdent(safeTable);
-
-    try {
-      let rowCount = 0;
-      let columns: TableColumn[] = [];
-
-      if (conn.type === "http_json") {
-        const url = String(conn.config.url ?? "").trim();
-        if (!url) throw new Error("HTTP JSON connector requires a url");
-        const headers: Record<string, string> = {};
-        if (conn.config.authHeader) headers.authorization = String(conn.config.authHeader);
-        const res = await fetch(url, { headers });
-        if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-        const json = await res.json();
-        const extracted = extractJsonPath(json, conn.config.jsonPath ? String(conn.config.jsonPath) : undefined);
-        const rows = Array.isArray(extracted)
-          ? (extracted as Record<string, unknown>[])
-          : extracted && typeof extracted === "object"
-            ? [extracted as Record<string, unknown>]
-            : [];
-        const persisted = await this.db.persistRowsToTable(safeTable, rows, {
-          displayName: conn.name,
-          sourceType: "upload",
-        });
-        rowCount = persisted.rowCount;
-        columns = persisted.columns;
-      } else if (conn.type === "http_csv") {
-        const url = String(conn.config.url ?? "").trim();
-        if (!url) throw new Error("HTTP CSV connector requires a url");
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-        const csvText = await res.text();
-        const persisted = await this.db.persistCsvToTable(safeTable, csvText, {
-          displayName: conn.name,
-          sourceType: "upload",
-        });
-        rowCount = persisted.rowCount;
-        columns = persisted.columns;
-      } else if (conn.type === "parquet_url") {
-        const url = String(conn.config.url ?? "").trim();
-        if (!url) throw new Error("Parquet URL connector requires a url");
-        await this.db.exec(`INSTALL httpfs; LOAD httpfs;`);
-        await this.db.exec(`CREATE OR REPLACE TABLE ${qTable} AS SELECT * FROM read_parquet(${escapeSqlLiteral(url)})`);
-        const meta = await this.refreshDatasetMetadata(safeTable, conn.name);
-        rowCount = meta.rowCount;
-        columns = meta.columns;
-      } else if (conn.type === "s3_parquet") {
-        const s3Uri = String(conn.config.s3Uri ?? "").trim();
-        if (!s3Uri) throw new Error("S3 Parquet connector requires an s3Uri (e.g. s3://bucket/path/*.parquet)");
-        await this.db.exec(`INSTALL httpfs; LOAD httpfs;`);
-        if (conn.config.region) {
-          await this.db.exec(`SET s3_region=${escapeSqlLiteral(String(conn.config.region))};`);
-        }
-        if (conn.config.endpoint) {
-          await this.db.exec(`SET s3_endpoint=${escapeSqlLiteral(String(conn.config.endpoint))};`);
-          await this.db.exec(`SET s3_url_style='path';`);
-        }
-        if (conn.config.accessKeyId) {
-          await this.db.exec(`SET s3_access_key_id=${escapeSqlLiteral(String(conn.config.accessKeyId))};`);
-        }
-        if (conn.config.secretAccessKey) {
-          await this.db.exec(`SET s3_secret_access_key=${escapeSqlLiteral(String(conn.config.secretAccessKey))};`);
-        }
-        await this.db.exec(`CREATE OR REPLACE TABLE ${qTable} AS SELECT * FROM read_parquet(${escapeSqlLiteral(s3Uri)})`);
-        const meta = await this.refreshDatasetMetadata(safeTable, conn.name);
-        rowCount = meta.rowCount;
-        columns = meta.columns;
-      } else if (conn.type === "postgres") {
-        const connStr = String(conn.config.connectionString ?? "").trim();
-        const sqlQuery = String(conn.config.query ?? "").trim();
-        if (!connStr || !sqlQuery) throw new Error("Postgres connector requires connectionString and query");
-        const alias = `pg_${crypto.randomUUID().slice(0, 6)}`;
-        await this.db.exec(`INSTALL postgres; LOAD postgres;`);
-        await this.db.exec(`ATTACH ${escapeSqlLiteral(connStr)} AS ${quoteIdent(alias)} (TYPE POSTGRES, READ_ONLY);`);
-        try {
-          await this.db.exec(
-            `CREATE OR REPLACE TABLE ${qTable} AS SELECT * FROM postgres_query(${escapeSqlLiteral(alias)}, ${escapeSqlLiteral(sqlQuery)})`
-          );
-        } finally {
-          await this.db.exec(`DETACH ${quoteIdent(alias)};`).catch(() => {});
-        }
-        const meta = await this.refreshDatasetMetadata(safeTable, conn.name);
-        rowCount = meta.rowCount;
-        columns = meta.columns;
-      } else if (conn.type === "mysql") {
-        const connStr = String(conn.config.connectionString ?? "").trim();
-        const sqlQuery = String(conn.config.query ?? "").trim();
-        if (!connStr || !sqlQuery) throw new Error("MySQL connector requires connectionString and query");
-        const alias = `my_${crypto.randomUUID().slice(0, 6)}`;
-        await this.db.exec(`INSTALL mysql; LOAD mysql;`);
-        await this.db.exec(`ATTACH ${escapeSqlLiteral(connStr)} AS ${quoteIdent(alias)} (TYPE MYSQL, READ_ONLY);`);
-        try {
-          await this.db.exec(
-            `CREATE OR REPLACE TABLE ${qTable} AS SELECT * FROM mysql_query(${escapeSqlLiteral(alias)}, ${escapeSqlLiteral(sqlQuery)})`
-          );
-        } finally {
-          await this.db.exec(`DETACH ${quoteIdent(alias)};`).catch(() => {});
-        }
-        const meta = await this.refreshDatasetMetadata(safeTable, conn.name);
-        rowCount = meta.rowCount;
-        columns = meta.columns;
-      } else {
-        throw new Error(`Unsupported connector type: ${conn.type}`);
+  async migrateSecrets() {
+    const rows = await this.db.metadataQuery<ConnectorRow>("SELECT * FROM _bi_connectors");
+    for (const row of rows) {
+      if (this.secrets.encrypted(row.config_json)) continue;
+      const config = this.readConfig(row);
+      if (hasSecrets(config)) {
+        await this.db.metadataExec("UPDATE _bi_connectors SET config_json = ?, last_error = NULL WHERE id = ?",
+          [this.secrets.seal(row.config_json, `connector:${row.id}`), row.id]);
       }
-
-      await this.db.exec(`
-        UPDATE _bi_connectors
-        SET last_sync_at = ${escapeSqlLiteral(now)},
-            last_row_count = ${rowCount},
-            last_status = 'success',
-            last_error = NULL
-        WHERE id = ${escapeSqlLiteral(conn.id)}
-      `);
-
-      const durationMs = Math.round((performance.now() - start) * 10) / 10;
-      return {
-        connector: {
-          ...conn,
-          lastSyncAt: now,
-          lastRowCount: rowCount,
-          lastStatus: "success",
-          lastError: null,
-        },
-        rowCount,
-        columns,
-        durationMs,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      await this.db.exec(`
-        UPDATE _bi_connectors
-        SET last_sync_at = ${escapeSqlLiteral(now)},
-            last_status = 'error',
-            last_error = ${escapeSqlLiteral(msg)}
-        WHERE id = ${escapeSqlLiteral(conn.id)}
-      `);
-      throw err;
     }
   }
 
-  private async refreshDatasetMetadata(
-    tableName: string,
-    displayName: string
-  ): Promise<{ rowCount: number; columns: TableColumn[] }> {
-    const columns = await this.db.describeTable(tableName);
-    const cnt = await this.db.queryOne<{ cnt: number }>(`SELECT COUNT(*)::BIGINT AS cnt FROM ${quoteIdent(tableName)}`);
-    const rowCount = Number(cnt?.cnt ?? 0);
+  async listConnectors(): Promise<DataConnector[]> {
+    const rows = await this.db.metadataQuery<ConnectorRow>("SELECT * FROM _bi_connectors ORDER BY created_at DESC");
+    return rows.map((row) => this.format(row, this.readConfig(row)));
+  }
+
+  async createConnector(input: { name: string; type: ConnectorType; targetTable: string; config: Record<string, unknown> }) {
+    const config = parseInput(configSchemas[input.type] as z.ZodType<Record<string, unknown>>, input.config);
+    if (typeof config.url === "string") outboundUrl(config.url);
+    if (typeof config.endpoint === "string") outboundUrl(config.endpoint.includes("://") ? config.endpoint : `https://${config.endpoint}`);
+    const id = `con_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    await this.db.exec(`
-      INSERT OR REPLACE INTO _bi_datasets (name, display_name, source_type, query_id, row_count, columns_json, updated_at)
-      VALUES (
-        ${escapeSqlLiteral(tableName)},
-        ${escapeSqlLiteral(displayName)},
-        'upload',
-        NULL,
-        ${rowCount},
-        ${escapeSqlLiteral(JSON.stringify(columns))},
-        ${escapeSqlLiteral(now)}
-      )
-    `);
-    return { rowCount, columns };
+    const target = sanitizeIdentifier(input.targetTable);
+    const json = JSON.stringify(config);
+    await this.db.metadataExec(
+      "INSERT INTO _bi_connectors (id, name, type, target_table, config_json, last_status, created_at) VALUES (?, ?, ?, ?, ?, 'idle', ?)",
+      [id, input.name, input.type, target, hasSecrets(config) ? this.secrets.seal(json, `connector:${id}`) : json, now]
+    );
+    return this.format({
+      id, name: input.name, type: input.type, target_table: target, config_json: "",
+      last_sync_at: null, last_row_count: null, last_status: "idle", created_at: now,
+    }, config);
+  }
+
+  async deleteConnector(id: string): Promise<void> {
+    if (this.running.has(id)) throw new HttpError(409, "Connector sync is in progress.");
+    await this.db.metadataExec("DELETE FROM _bi_connectors WHERE id = ?", [id]);
+  }
+
+  async syncConnector(id: string) {
+    if (this.running.size >= 2 || this.running.has(id)) throw new HttpError(429, "Connector sync limit reached.");
+    this.running.add(id);
+    try {
+      const row = await this.db.metadataOne<ConnectorRow>("SELECT * FROM _bi_connectors WHERE id = ?", [id]);
+      if (!row) throw new HttpError(404, "Connector not found.");
+      const config = this.readConfig(row);
+      const start = performance.now();
+      const now = new Date().toISOString();
+      try {
+        const { rowCount, columns } = await this.importSource(row, config);
+        await this.db.metadataExec("UPDATE _bi_connectors SET last_sync_at = ?, last_row_count = ?, last_status = 'success', last_error = NULL WHERE id = ?", [now, rowCount, id]);
+        return {
+          connector: this.format({ ...row, last_sync_at: now, last_row_count: rowCount, last_status: "success" }, config),
+          rowCount, columns, durationMs: Math.round((performance.now() - start) * 10) / 10,
+        };
+      } catch (err) {
+        await this.db.metadataExec("UPDATE _bi_connectors SET last_sync_at = ?, last_status = 'error', last_error = 'Connector sync failed.' WHERE id = ?", [now, id]);
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(502, "Connector sync failed.");
+      }
+    } finally {
+      this.running.delete(id);
+    }
+  }
+
+  private async importSource(row: ConnectorRow, raw: Record<string, unknown>) {
+    const meta = { displayName: row.name, sourceType: "upload" as const };
+    const table = row.target_table;
+    if (row.type === "postgres" || row.type === "mysql") {
+      const config = parseInput(configSchemas[row.type], raw);
+      return this.db.persistRowsToTable(table, await readRemoteDatabase(row.type, config.connectionString, config.query, this.db), meta);
+    }
+    if (row.type === "s3_parquet") {
+      const config = parseInput(configSchemas.s3_parquet, raw);
+      return this.db.persistParquetToTable(table, await readS3Parquet(config), meta);
+    }
+    if (row.type === "http_json") {
+      const config = parseInput(configSchemas.http_json, raw);
+      const headers: Record<string, string> = config.authHeader ? { authorization: config.authHeader } : {};
+      const response = await safeFetch(config.url, { headers });
+      if (!response.ok) throw new Error("Connector received an HTTP error.");
+      const value = extractJsonPath(await response.json(), config.jsonPath);
+      const rows = Array.isArray(value) ? value : value && typeof value === "object" ? [value] : [];
+      return this.db.persistRowsToTable(table, importRows(rows), meta);
+    }
+    const config = parseInput(configSchemas[row.type], raw);
+    const response = await safeFetch(config.url, {}, 16 * 1024 * 1024);
+    if (!response.ok) throw new Error("Connector received an HTTP error.");
+    if (row.type === "http_csv") return this.db.persistCsvToTable(table, await response.text(), meta);
+    return this.db.persistParquetToTable(table, [new Uint8Array(await response.arrayBuffer())], meta);
   }
 }

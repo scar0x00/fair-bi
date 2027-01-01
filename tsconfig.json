@@ -12,6 +12,7 @@
     "isolatedModules": true,
     "types": ["bun-types"],
     "paths": {
+      "fair-bi/query": ["./src/server/engine/querySdk.ts"],
       "@shared/*": ["./src/shared/*"],
       "@server/*": ["./src/server/*"],
       "@web/*": ["./src/web/*"]

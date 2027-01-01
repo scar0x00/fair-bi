@@ -10,8 +10,12 @@ import { ConnectorEngine } from "../engine/connectors";
 import { SecurityEngine } from "../engine/security";
 import { AskDataEngine } from "../engine/askDataEngine";
 import { buildLineageGraph, sortQueriesTopologically } from "../engine/lineage";
+import { hasWorkspaceAdmin, type Principal } from "../access";
+import { HttpError } from "../httpError";
+import { activeFilter, importRows, reportPages, requestJson } from "../schemas";
+import { validateMeasure } from "../engine/measureExpression";
+import { datasetSearch } from "../db/search";
 import type {
-  ActiveFilter,
   DatasetTable,
   Measure,
   McpAuditEntry,
@@ -207,34 +211,45 @@ export const MCP_TOOL_CATALOG: McpToolDoc[] = [
   },
 ];
 
+async function retainMcpLogs(db: FairBIDatabase) {
+  await db.metadataExec(
+    "DELETE FROM _bi_mcp_logs WHERE executed_at < ? OR id IN (SELECT id FROM _bi_mcp_logs ORDER BY executed_at DESC, id DESC OFFSET 1000)",
+    [new Date(Date.now() - 30 * 86_400_000).toISOString()]
+  );
+}
+
+export async function initializeMcpAudit(db: FairBIDatabase) {
+  // Earlier versions wrote unredacted arguments and results.
+  await db.metadataExec("UPDATE _bi_mcp_logs SET args_json = '{}', summary = 'Legacy tool call' WHERE summary <> 'Tool completed' AND summary <> 'Tool failed'");
+  await retainMcpLogs(db);
+}
+
 async function logMcpCall(
   db: FairBIDatabase,
   toolName: string,
   args: unknown,
   status: "success" | "error",
-  durationMs: number,
-  summary: string
+  durationMs: number
 ): Promise<void> {
   try {
-    await db.exec(`
-      INSERT INTO _bi_mcp_logs (id, tool_name, args_json, status, duration_ms, summary, executed_at)
-      VALUES (
-        ${escapeSqlLiteral(crypto.randomUUID())},
-        ${escapeSqlLiteral(toolName)},
-        ${escapeSqlLiteral(JSON.stringify(args ?? {}).slice(0, 2000))},
-        ${escapeSqlLiteral(status)},
-        ${Math.round(durationMs * 10) / 10},
-        ${escapeSqlLiteral(summary.slice(0, 500))},
-        ${escapeSqlLiteral(new Date().toISOString())}
-      )
-    `);
+    const appendix = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+    const sample = MCP_TOOL_CATALOG.find((item) => item.name === toolName)?.sampleArgs ?? {};
+    const fields = Object.fromEntries(Object.keys(sample).filter((key) => Object.hasOwn(appendix, key))
+      .map((key) => [key, /secret|token|password|key|auth|connection/i.test(key) ? "[redacted]" : "[provided]"]));
+    await db.metadataExec(
+      "INSERT INTO _bi_mcp_logs (id, tool_name, args_json, status, duration_ms, summary, executed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [crypto.randomUUID(), toolName, JSON.stringify(fields), status, durationMs,
+        status === "success" ? "Tool completed" : "Tool failed", new Date().toISOString()]
+    );
+    await retainMcpLogs(db);
   } catch {
-    // non-fatal audit logging
+    console.error("[fair-bi] MCP audit recording failed.");
   }
 }
 
 export async function listMcpAuditLogs(db: FairBIDatabase, limit = 40): Promise<McpAuditEntry[]> {
-  const rows = await db.query<{
+  await retainMcpLogs(db);
+  const rows = await db.metadataQuery<{
     id: string;
     tool_name: string;
     args_json: string;
@@ -256,7 +271,7 @@ export async function listMcpAuditLogs(db: FairBIDatabase, limit = 40): Promise<
 }
 
 async function loadWorkspaceSnapshot(db: FairBIDatabase) {
-  const dsRows = await db.query<{
+  const dsRows = await db.metadataQuery<{
     name: string;
     display_name: string;
     source_type: "query" | "upload" | "seed";
@@ -275,7 +290,7 @@ async function loadWorkspaceSnapshot(db: FairBIDatabase) {
     updatedAt: r.updated_at,
   }));
 
-  const qRows = await db.query<{
+  const qRows = await db.metadataQuery<{
     id: string;
     name: string;
     description: string;
@@ -306,7 +321,7 @@ async function loadWorkspaceSnapshot(db: FairBIDatabase) {
     updatedAt: r.updated_at,
   }));
 
-  const mRows = await db.query<{
+  const mRows = await db.metadataQuery<{
     id: string;
     name: string;
     table_name: string;
@@ -327,13 +342,17 @@ async function loadWorkspaceSnapshot(db: FairBIDatabase) {
     createdAt: r.created_at,
   }));
 
-  const rRows = await db.query<{ definition_json: string }>(`SELECT definition_json FROM _bi_reports ORDER BY updated_at DESC`);
+  const rRows = await db.metadataQuery<{ definition_json: string }>(`SELECT definition_json FROM _bi_reports ORDER BY updated_at DESC`);
   const reports: Report[] = rRows.map((r) => JSON.parse(r.definition_json));
 
   return { datasets, queries, measures, reports };
 }
 
-export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
+export function createFairBIMcpServer(
+  deps: FairBIMcpDeps, principal: Principal = { permission: "admin", role: null }
+): McpServer {
+  const scopedTools = new Set(["list_reports", "query_visual_data", "ask_data"]);
+  const workspaceAdmin = hasWorkspaceAdmin(principal);
   const { db, queryEngine, visualEngine, automation, connectors, security, askData } = deps;
 
   const server = new McpServer({
@@ -348,14 +367,17 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
     return async (args: TArgs) => {
       const start = performance.now();
       try {
-        const { data, summary } = await fn(args);
-        await logMcpCall(db, toolName, args, "success", performance.now() - start, summary);
+        if (!workspaceAdmin && !scopedTools.has(toolName)) throw new HttpError(403, "Permission denied.");
+        const { data } = await fn(args);
+        await logMcpCall(db, toolName, args, "success", performance.now() - start);
         return {
           content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
         };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await logMcpCall(db, toolName, args, "error", performance.now() - start, msg);
+        const requestId = crypto.randomUUID();
+        const msg = err instanceof HttpError ? err.message : `Tool failed. Reference ${requestId}.`;
+        if (!(err instanceof HttpError)) console.error("[fair-bi] MCP tool failed", { requestId, toolName });
+        await logMcpCall(db, toolName, args, "error", performance.now() - start);
         return {
           isError: true,
           content: [{ type: "text" as const, text: `Error in ${toolName}: ${msg}` }],
@@ -406,16 +428,12 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
       const safe = sanitizeIdentifier(tableName);
       const cols = await db.describeTable(safe);
       const qTable = quoteIdent(safe);
-      let whereSql = "";
-      if (search?.trim() && cols.length > 0) {
-        const esc = search.trim().replace(/'/g, "''").toLowerCase();
-        whereSql = `WHERE (${cols.map((c) => `LOWER(CAST(${quoteIdent(c.name)} AS VARCHAR)) LIKE '%${esc}%'`).join(" OR ")})`;
-      }
+      const { whereSql, params } = datasetSearch(cols, search ?? "");
       const orderSql =
         sortBy && cols.some((c) => c.name === sortBy)
           ? `ORDER BY ${quoteIdent(sortBy)} ${sortDir === "desc" ? "DESC" : "ASC"}`
           : "";
-      const rows = await db.query(`SELECT * FROM ${qTable} ${whereSql} ${orderSql} LIMIT ${limit}`);
+      const rows = await db.query(`SELECT * FROM ${qTable} ${whereSql} ${orderSql} LIMIT ${limit}`, params);
       return { data: { tableName: safe, rowCount: rows.length, rows }, summary: `Previewed ${rows.length} rows of ${safe}` };
     })
   );
@@ -429,11 +447,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
       limit: z.number().int().min(1).max(500).optional(),
     },
     wrapTool("run_sql", async ({ sql, limit = 100 }) => {
-      const trimmed = sql.trim();
-      if (!/^(SELECT|WITH|DESCRIBE|SHOW|SUMMARIZE)\b/i.test(trimmed)) {
-        throw new Error("Only read-only SELECT / WITH / DESCRIBE / SHOW / SUMMARIZE statements are permitted.");
-      }
-      const rows = await db.query(trimmed);
+      const rows = await db.readOnlySql(sql, limit);
       return {
         data: { totalReturned: rows.length, rows: rows.slice(0, limit) },
         summary: `Executed SQL (${rows.length} rows)`,
@@ -457,7 +471,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
         const res = await db.persistCsvToTable(name, content, { displayName, sourceType: "upload" });
         return { data: res, summary: `Imported CSV into ${res.tableName} (${res.rowCount} rows)` };
       }
-      const rows = typeof content === "string" ? (JSON.parse(content) as Record<string, unknown>[]) : content;
+      const rows = importRows(content);
       const res = await db.persistRowsToTable(name, rows, { displayName, sourceType: "upload" });
       return { data: res, summary: `Imported JSON into ${res.tableName} (${res.rowCount} rows)` };
     })
@@ -490,7 +504,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
       const id = input.id || `qry_${crypto.randomUUID().slice(0, 8)}`;
       const safeTarget = sanitizeIdentifier(input.targetTable);
       const now = new Date().toISOString();
-      await db.exec(`
+      await db.metadataExec(`
         INSERT OR REPLACE INTO _bi_queries (id, name, description, target_table, code, params_json, last_status, created_at, updated_at)
         VALUES (
           ${escapeSqlLiteral(id)},
@@ -527,7 +541,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
       let params = input.params ?? {};
 
       if (input.queryId) {
-        const q = await db.queryOne<{ name: string; target_table: string; code: string; params_json: string }>(
+        const q = await db.metadataOne<{ name: string; target_table: string; code: string; params_json: string }>(
           `SELECT name, target_table, code, params_json FROM _bi_queries WHERE id = ${escapeSqlLiteral(input.queryId)}`
         );
         if (!q) throw new Error(`Query not found: ${input.queryId}`);
@@ -640,10 +654,11 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
       description: z.string().optional(),
     },
     wrapTool("create_measure", async (input) => {
+      validateMeasure(input.kind, input.expression);
       const id = `msr_${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
       const safeTable = sanitizeIdentifier(input.tableName);
-      await db.exec(`
+      await db.metadataExec(`
         INSERT INTO _bi_measures (id, name, table_name, kind, expression, format, description, created_at)
         VALUES (
           ${escapeSqlLiteral(id)},
@@ -673,7 +688,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
     },
     wrapTool("create_relationship", async (input) => {
       const id = `rel_${crypto.randomUUID().slice(0, 8)}`;
-      await db.exec(`
+      await db.metadataExec(`
         INSERT INTO _bi_relationships (id, from_table, from_column, to_table, to_column, cardinality, active)
         VALUES (
           ${escapeSqlLiteral(id)},
@@ -707,7 +722,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
     {
       name: z.string(),
       description: z.string().optional(),
-      pages: z.array(z.any()).optional(),
+      pages: reportPages.optional(),
     },
     wrapTool("create_report", async (input) => {
       const now = new Date().toISOString();
@@ -732,7 +747,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
                 },
               ],
       };
-      await db.exec(`
+      await db.metadataExec(`
         INSERT INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
         VALUES (
           ${escapeSqlLiteral(report.id)},
@@ -785,7 +800,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
       h: z.number().int().min(2).max(8).default(4),
     },
     wrapTool("add_or_update_visual", async (input) => {
-      const row = await db.queryOne<{ definition_json: string }>(
+      const row = await db.metadataOne<{ definition_json: string }>(
         `SELECT definition_json FROM _bi_reports WHERE id = ${escapeSqlLiteral(input.reportId)}`
       );
       if (!row) throw new Error(`Report not found: ${input.reportId}`);
@@ -825,7 +840,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
 
       const now = new Date().toISOString();
       report.updatedAt = now;
-      await db.exec(`
+      await db.metadataExec(`
         UPDATE _bi_reports
         SET definition_json = ${escapeSqlLiteral(JSON.stringify(report))},
             updated_at = ${escapeSqlLiteral(now)}
@@ -850,15 +865,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
       yField: z.string(),
       agg: z.enum(["sum", "avg", "count", "count_distinct", "min", "max", "measure"]).default("sum"),
       legendField: z.string().optional(),
-      filters: z
-        .array(
-          z.object({
-            tableName: z.string(),
-            column: z.string(),
-            values: z.array(z.union([z.string(), z.number(), z.boolean()])),
-          })
-        )
-        .optional(),
+      filters: z.array(activeFilter).max(32).optional(),
     },
     wrapTool("query_visual_data", async (input) => {
       const res = await visualEngine.runVisualQuery(
@@ -876,7 +883,8 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
           yFields: [{ field: input.yField, agg: input.agg }],
           legendField: input.legendField,
         },
-        (input.filters ?? []) as ActiveFilter[]
+        input.filters ?? [],
+        principal.role?.rules
       );
       return { data: res, summary: `Queried ${input.tableName} (${res.rows.length} groups in ${res.durationMs}ms)` };
     })
@@ -946,18 +954,18 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
     "ask_data",
     "Answer a natural-language analytics question against DuckDB and return an executive takeaway + Apache ECharts visual config.",
     {
-      question: z.string(),
-      roleId: z.string().optional(),
+      question: z.string().trim().min(1).max(4000),
     },
-    wrapTool("ask_data", async ({ question, roleId }) => {
-      const role = roleId ? await security.getRole(roleId) : null;
-      const res = await askData.ask(question, { rlsRules: role?.rules });
+    wrapTool("ask_data", async ({ question }) => {
+      const res = await askData.ask(question, { rlsRules: principal.role?.rules });
       return {
         data: res,
         summary: `Ask Data (${res.mode}): ${res.visual.type} on ${res.visual.tableName}`,
       };
     })
   );
+
+  if (!workspaceAdmin) return server;
 
   // === MCP RESOURCES ===
   server.registerResource(
@@ -1024,7 +1032,7 @@ export function createFairBIMcpServer(deps: FairBIMcpDeps): McpServer {
     },
     async (uri, variables) => {
       const id = String(variables.reportId ?? "");
-      const row = await db.queryOne<{ definition_json: string }>(
+      const row = await db.metadataOne<{ definition_json: string }>(
         `SELECT definition_json FROM _bi_reports WHERE id = ${escapeSqlLiteral(id)}`
       );
       return {
@@ -1095,24 +1103,9 @@ Use describe_dataset and run_sql to compare time periods and segment contributio
   return server;
 }
 
-/**
- * Handles Web Standard Streamable HTTP MCP requests (`POST /mcp`, `GET /mcp`, `DELETE /mcp`)
- * directly inside Bun.serve with optional Bearer token protection (`FAIR_BI_MCP_TOKEN`).
- */
-export async function handleMcpHttpRequest(req: Request, deps: FairBIMcpDeps): Promise<Response> {
-  const expectedToken = process.env.FAIR_BI_MCP_TOKEN;
-  if (expectedToken) {
-    const auth = req.headers.get("authorization") ?? "";
-    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (bearer !== expectedToken) {
-      return Response.json(
-        { jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized: invalid FAIR_BI_MCP_TOKEN" }, id: null },
-        { status: 401 }
-      );
-    }
-  }
-
-  const server = createFairBIMcpServer(deps);
+export async function handleMcpHttpRequest(req: Request, deps: FairBIMcpDeps, principal: Principal): Promise<Response> {
+  const parsedBody = req.method === "POST" ? await requestJson(req, false, 256 * 1024) : undefined;
+  const server = createFairBIMcpServer(deps, principal);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, // stateless mode: every agent & container client works seamlessly
     enableJsonResponse: true,
@@ -1120,7 +1113,7 @@ export async function handleMcpHttpRequest(req: Request, deps: FairBIMcpDeps): P
 
   await server.connect(transport);
   try {
-    return await transport.handleRequest(req);
+    return await transport.handleRequest(req, { parsedBody });
   } finally {
     await transport.close().catch(() => {});
     await server.close().catch(() => {});

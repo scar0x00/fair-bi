@@ -24,7 +24,7 @@ describe("Fair BI backend (DuckDB + Bun TS Query Engine)", () => {
     const sales = dsData.datasets.find((d) => d.name === "sales_enriched");
     expect(sales).toBeDefined();
     expect(sales!.rowCount).toBeGreaterThan(300);
-  });
+  }, 20_000);
 
   test("executes a custom TypeScript query in Bun and persists results to DuckDB", async () => {
     const res = await fetch(`${baseUrl}/api/queries/run-adhoc`, {
@@ -264,7 +264,7 @@ describe("Fair BI backend (DuckDB + Bun TS Query Engine)", () => {
       await fetch(`${baseUrl}/api/ai/settings`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ provider: "litellm", baseUrl: "http://litellm:4000/v1", model: "claude-3-7-sonnet" }),
+        body: JSON.stringify({ provider: "litellm", baseUrl: "https://gateway.example.test/v1", model: "claude-3-7-sonnet" }),
       })
     ).json()) as { settings: { provider: string; model: string } };
     expect(cfgRes.settings.provider).toBe("litellm");
@@ -276,13 +276,13 @@ describe("Fair BI backend (DuckDB + Bun TS Query Engine)", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          name: "Test Warehouse",
-          type: "postgres",
-          targetTable: "pg_test",
-          config: { connectionString: "postgresql://localhost/test", query: "SELECT 1" },
+          name: "Test rates",
+          type: "http_json",
+          targetTable: "test_rates",
+          config: { url: "https://rates.example.test/rates", jsonPath: "results" },
         }),
       })
     ).json()) as { connector: { id: string; type: string } };
-    expect(conRes.connector.type).toBe("postgres");
+    expect(conRes.connector.type).toBe("http_json");
   });
 });

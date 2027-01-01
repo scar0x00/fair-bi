@@ -14,7 +14,7 @@ function mulberry32(seed: number) {
 }
 
 export async function seedDemoWorkspaceIfEmpty(db: FairBIDatabase, engine: BunQueryEngine): Promise<void> {
-  const existing = await db.queryOne<{ cnt: number }>(`SELECT COUNT(*)::BIGINT AS cnt FROM _bi_reports`);
+  const existing = await db.metadataOne<{ cnt: number }>(`SELECT COUNT(*)::BIGINT AS cnt FROM _bi_reports`);
   if (Number(existing?.cnt ?? 0) > 0) return;
 
   console.log("[fair-bi] Seeding initial Verdant Commerce workspace into DuckDB...");
@@ -295,7 +295,7 @@ export default async function query(ctx: QueryContext) {
 
   // Save and execute each TS query in Bun so results are truly persisted in DuckDB
   for (const q of tsQueries) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_queries (id, name, description, target_table, code, params_json, last_status, created_at, updated_at)
       VALUES (
         ${escapeSqlLiteral(q.id)},
@@ -358,7 +358,7 @@ export default async function query(ctx: QueryContext) {
   ];
 
   for (const r of relationships) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_relationships (id, from_table, from_column, to_table, to_column, cardinality, active)
       VALUES (
         ${escapeSqlLiteral(r.id)},
@@ -397,7 +397,7 @@ export default async function query(ctx: QueryContext) {
       name: "Annual Target Attainment %",
       tableName: "sales_enriched",
       kind: "ts",
-      expression: `Math.min(125, (sum("revenue") / 520000) * 100)`,
+      expression: `(sum("revenue") / 520000) * 100 > 125 ? 125 : (sum("revenue") / 520000) * 100`,
       format: "percent",
       description: "Progress toward the $520k annual revenue target.",
     },
@@ -413,7 +413,7 @@ export default async function query(ctx: QueryContext) {
   ];
 
   for (const m of measures) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_measures (id, name, table_name, kind, expression, format, description, created_at)
       VALUES (
         ${escapeSqlLiteral(m.id)},
@@ -708,7 +708,7 @@ export default async function query(ctx: QueryContext) {
     ],
   };
 
-  await db.exec(`
+  await db.metadataExec(`
     INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
     VALUES (
       ${escapeSqlLiteral(report.id)},
@@ -844,7 +844,7 @@ export default async function query(ctx: QueryContext) {
   ];
 
   for (const q of extraQueries) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_queries (id, name, description, target_table, code, params_json, last_status, created_at, updated_at)
       VALUES (
         ${escapeSqlLiteral(q.id)},
@@ -889,7 +889,7 @@ export default async function query(ctx: QueryContext) {
     },
   ];
   for (const m of extraMeasures) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_measures (id, name, table_name, kind, expression, format, description, created_at)
       VALUES (
         ${escapeSqlLiteral(m.id)},
@@ -1224,7 +1224,7 @@ export default async function query(ctx: QueryContext) {
   };
 
   for (const r of [saasReport, opsReport]) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
       VALUES (
         ${escapeSqlLiteral(r.id)},
@@ -1268,7 +1268,7 @@ export default async function query(ctx: QueryContext) {
     },
   ];
   for (const b of bookmarks) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_bookmarks (id, report_id, page_id, name, filters_json, created_at)
       VALUES (
         ${escapeSqlLiteral(b.id)},
@@ -1283,7 +1283,7 @@ export default async function query(ctx: QueryContext) {
 
   // Seed starter Scheduled Refreshes & Threshold Alerts
   const nextHour = new Date(Date.now() + 60 * 60_000).toISOString();
-  await db.exec(`
+  await db.metadataExec(`
     INSERT OR REPLACE INTO _bi_schedules (id, query_id, name, interval_minutes, enabled, last_run_at, next_run_at, last_status, created_at)
     VALUES
       ('sch_sales_hourly', 'qry_sales_enriched', 'Hourly Enriched Sales Refresh', 60, TRUE, ${escapeSqlLiteral(now)}, ${escapeSqlLiteral(nextHour)}, 'success', ${escapeSqlLiteral(now)}),
@@ -1324,7 +1324,7 @@ export default async function query(ctx: QueryContext) {
     },
   ];
   for (const role of rlsRoles) {
-    await db.exec(`
+    await db.metadataExec(`
       INSERT OR REPLACE INTO _bi_rls_roles (id, name, description, permission, rules_json, created_at)
       VALUES (
         ${escapeSqlLiteral(role.id)},
@@ -1338,7 +1338,7 @@ export default async function query(ctx: QueryContext) {
   }
 
   // Seed sample External Connector (ready to configure or sync)
-  await db.exec(`
+  await db.metadataExec(`
     INSERT OR REPLACE INTO _bi_connectors (id, name, type, target_table, config_json, last_status, created_at)
     VALUES (
       'con_sample_fx',
@@ -1350,18 +1350,6 @@ export default async function query(ctx: QueryContext) {
       ${escapeSqlLiteral(now)}
     );
 
-    INSERT INTO _bi_embeds (id, token, name, report_id, role_id, allow_filters, expires_at, created_at)
-    VALUES (
-      'emb_eu_board',
-      'fbi_eu_board_demo_share',
-      'Europe Executive Board Embed',
-      'rpt_verdant_exec',
-      'role_eu_lead',
-      TRUE,
-      NULL,
-      ${escapeSqlLiteral(now)}
-    )
-    ON CONFLICT (id) DO NOTHING;
   `);
 
   console.log("[fair-bi] Demo workspace seeded successfully (3 reports, 6 TS queries, bookmarks, schedules, alerts & RLS roles).");

@@ -1,6 +1,6 @@
 import type { EChartsOption } from "echarts";
 import type { Measure, VisualConfig, VisualPalette } from "@shared/types";
-import { formatAxisNumber, formatValue } from "./format";
+import { escapeHtml, formatAxisNumber, formatValue } from "./format";
 
 export const PALETTES: Record<VisualPalette, string[]> = {
   forest: ["#163300", "#3B7A57", "#87DB48", "#2563EB", "#D97706", "#E11D48", "#64748B"],
@@ -120,8 +120,8 @@ export function buildEChartsOption(
         ...baseTooltip,
         formatter: (params: unknown) => {
           const p = params as { name: string; value: number; percent: number; marker: string };
-          return `<div style="font-weight:600;margin-bottom:4px">${p.marker}${p.name}</div>
-                  <div style="font-variant-numeric:tabular-nums">${formatValue(p.value, fmt)} <span style="color:#69756C">(${p.percent}%)</span></div>`;
+          return `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(p.name)}</div>
+                  <div style="font-variant-numeric:tabular-nums">${escapeHtml(formatValue(p.value, fmt))} <span style="color:#69756C">(${escapeHtml(p.percent)}%)</span></div>`;
         },
       },
       legend: {
@@ -202,7 +202,7 @@ export function buildEChartsOption(
         ...baseTooltip,
         formatter: (params: unknown) => {
           const p = params as { name: string; value: number };
-          return `<div style="font-weight:600">${p.name}</div><div style="font-variant-numeric:tabular-nums">${formatValue(p.value, fmt)}</div>`;
+          return `<div style="font-weight:600">${escapeHtml(p.name)}</div><div style="font-variant-numeric:tabular-nums">${escapeHtml(formatValue(p.value, fmt))}</div>`;
         },
       },
       series: [
@@ -245,7 +245,7 @@ export function buildEChartsOption(
         ...baseTooltip,
         formatter: (params: unknown) => {
           const p = params as { name: string; value: number; marker: string };
-          return `<div style="font-weight:600">${p.marker}${p.name}</div><div>${formatValue(p.value, fmt)}</div>`;
+          return `<div style="font-weight:600">${escapeHtml(p.name)}</div><div>${escapeHtml(formatValue(p.value, fmt))}</div>`;
         },
       },
       series: [
@@ -296,8 +296,8 @@ export function buildEChartsOption(
         ...baseTooltip,
         formatter: (params: unknown) => {
           const p = params as { value: [number, number, number] };
-          return `<div style="font-weight:600;margin-bottom:2px">${yCats[p.value[1]]} · ${xCats[p.value[0]]}</div>
-                  <div style="font-variant-numeric:tabular-nums">${formatValue(p.value[2], fmt)}</div>`;
+          return `<div style="font-weight:600;margin-bottom:2px">${escapeHtml(yCats[p.value[1]])} · ${escapeHtml(xCats[p.value[0]])}</div>
+                  <div style="font-variant-numeric:tabular-nums">${escapeHtml(formatValue(p.value[2], fmt))}</div>`;
         },
       },
       grid: { top: 10, right: 16, bottom: 32, left: 100 },
@@ -365,8 +365,8 @@ export function buildEChartsOption(
         ...baseTooltip,
         formatter: (params: unknown) => {
           const p = params as { seriesName: string; value: [number, number, number]; marker: string };
-          return `<div style="font-weight:600">${p.marker}${p.seriesName}</div>
-                  <div>X: ${formatValue(p.value[0], "number")} · Y: ${formatValue(p.value[1], fmt)}</div>`;
+          return `<div style="font-weight:600">${escapeHtml(p.seriesName)}</div>
+                  <div>X: ${escapeHtml(formatValue(p.value[0], "number"))} · Y: ${escapeHtml(formatValue(p.value[1], fmt))}</div>`;
         },
       },
       legend: groups.size > 1 ? { bottom: 0, icon: "circle", itemWidth: 8, textStyle: { color: "#515D54", fontSize: 11 } } : undefined,
@@ -541,11 +541,11 @@ export function buildEChartsOption(
           const rawVal = typeof p.value === "object" && p.value !== null ? p.value.value : p.value;
           const itemFmt = visual.yFields[p.seriesIndex]?.format ?? fmt;
           return `<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:4px">
-            <span style="color:#515D54">${p.marker}${p.seriesName}</span>
-            <span style="font-weight:600;font-variant-numeric:tabular-nums">${formatValue(rawVal, itemFmt)}</span>
+            <span style="color:#515D54">${escapeHtml(p.seriesName)}</span>
+            <span style="font-weight:600;font-variant-numeric:tabular-nums">${escapeHtml(formatValue(rawVal, itemFmt))}</span>
           </div>`;
         });
-        return `<div style="font-weight:600;color:#111813;margin-bottom:4px">${title}</div>${lines.join("")}`;
+        return `<div style="font-weight:600;color:#111813;margin-bottom:4px">${escapeHtml(title)}</div>${lines.join("")}`;
       },
     },
     legend: showLegend

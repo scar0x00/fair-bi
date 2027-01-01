@@ -11,7 +11,7 @@ import {
   Shield,
 } from "lucide-react";
 import type { Bookmark, DatasetTable, Measure, Relationship, Report, RlsRole, TsQuery } from "@shared/types";
-import { api } from "@web/lib/api";
+import { api, type WorkspaceSession } from "@web/lib/api";
 import { ReportWorkspace } from "./components/ReportWorkspace";
 import { TsQueryStudio } from "./components/TsQueryStudio";
 import { DataExplorer } from "./components/DataExplorer";
@@ -24,12 +24,61 @@ import { EmbedReportView } from "./components/EmbedReportView";
 type WorkspaceTab = "report" | "queries" | "data" | "model" | "automation" | "mcp";
 
 export function App() {
-  // Standalone Signed Embed Mode (`/embed/:token`)
-  const embedMatch = typeof window !== "undefined" ? window.location.pathname.match(/^\/embed\/([a-zA-Z0-9_-]+)$/) : null;
-  if (embedMatch) {
-    return <EmbedReportView token={embedMatch[1]} />;
-  }
+  const embedMatch = window.location.pathname.match(/^\/embed\/([a-zA-Z0-9_-]+)$/);
+  return embedMatch ? <EmbedReportView token={embedMatch[1]} /> : <WorkspaceAccess />;
+}
 
+function WorkspaceAccess() {
+  const [session, setSession] = useState<WorkspaceSession | null | undefined>();
+  const [token, setToken] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  useEffect(() => {
+    api.session().then(setSession).catch((err: Error) => {
+      setError(err.message);
+      setSession(null);
+    });
+  }, []);
+  if (session) return <Workspace session={session} onSignOut={async () => { await api.logout(); setSession(null); }} />;
+  if (session === undefined) return <p role="status" className="p-5">Loading Fair BI…</p>;
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-[#F6F7F5] p-5">
+      <form className="w-full max-w-sm space-y-4 rounded-xl border border-[#E4E8E0] bg-white p-6"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          setError("");
+          setPending(true);
+          try {
+            const authenticated = await api.login(token);
+            if (!authenticated) throw new Error("The browser did not accept the session.");
+            setToken("");
+            setSession(authenticated);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : "Sign-in failed.");
+          } finally {
+            setPending(false);
+          }
+        }}>
+        <h1 className="text-lg font-bold">Sign in to Fair BI</h1>
+        <label className="block space-y-1 text-sm font-semibold">
+          <span>Workspace access token</span>
+          <input type="password" autoComplete="current-password" required maxLength={512} value={token}
+            onChange={(event) => setToken(event.target.value)}
+            className="w-full rounded-lg border border-[#CFD6CA] px-3 py-2" />
+        </label>
+        {error && <p role="alert" className="text-sm text-[#B42318]">{error}</p>}
+        <button type="submit" disabled={pending}
+          className="rounded-full bg-[#9FE870] px-4 py-2 text-sm font-bold text-[#122B05] disabled:opacity-60">
+          {pending ? "Signing in…" : "Sign in"}
+        </button>
+      </form>
+    </main>
+  );
+}
+
+function Workspace({ session, onSignOut }: { session: WorkspaceSession; onSignOut: () => Promise<void> }) {
+  const canManage = !session.restricted;
+  const canBookmark = session.permission !== "viewer";
   const [tab, setTab] = useState<WorkspaceTab>("report");
   const [datasets, setDatasets] = useState<DatasetTable[]>([]);
   const [queries, setQueries] = useState<TsQuery[]>([]);
@@ -72,13 +121,13 @@ export function App() {
   const loadWorkspace = useCallback(async () => {
     const [healthRes, dsRes, qRes, relRes, msrRes, rptRes, bmkRes, roleRes] = await Promise.all([
       api.health(),
-      api.listDatasets(),
-      api.listQueries(),
-      api.listRelationships(),
+      canManage ? api.listDatasets() : { datasets: [] },
+      canManage ? api.listQueries() : { queries: [] },
+      canManage ? api.listRelationships() : { relationships: [] },
       api.listMeasures(),
       api.listReports(),
-      api.listBookmarks(),
-      api.listRoles(),
+      canBookmark ? api.listBookmarks() : { bookmarks: [] },
+      canManage ? api.listRoles() : { roles: [] },
     ]);
     setRuntimeInfo(`${healthRes.runtime} · DuckDB (${healthRes.tableCount})`);
     setDatasets(dsRes.datasets);
@@ -91,7 +140,7 @@ export function App() {
     setActiveReportId((prev) =>
       prev && rptRes.reports.some((r) => r.id === prev) ? prev : rptRes.reports[0]?.id || ""
     );
-  }, []);
+  }, [canManage, canBookmark]);
 
   useEffect(() => {
     loadWorkspace().catch((err) => notify(err instanceof Error ? err.message : "Failed to load workspace"));
@@ -165,7 +214,7 @@ export function App() {
           aria-label="Workspaces"
           className="hidden items-center gap-1 rounded-full border border-[#E4E8E0] bg-[#F6F7F5] p-1 md:flex"
         >
-          {NAV_ITEMS.map((item) => {
+          {NAV_ITEMS.filter((item) => canManage || item.id === "report").map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
@@ -187,7 +236,7 @@ export function App() {
         {/* Right Utility Actions (View-As RLS Role, Search, Refresh) */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {/* View-As RLS Role Selector */}
-          <select
+          {canManage && <select
             aria-label="View as RLS role"
             value={activeRoleId ?? ""}
             onChange={(e) => {
@@ -208,9 +257,9 @@ export function App() {
                 View as: {r.name}
               </option>
             ))}
-          </select>
+          </select>}
 
-          <button
+          {canManage && <button
             type="button"
             onClick={() => setPaletteOpen(true)}
             aria-label="Command palette"
@@ -221,9 +270,9 @@ export function App() {
             <kbd className="hidden rounded bg-white px-1.5 py-0.5 font-mono-code text-[10px] text-[#69756C] lg:inline">
               ⌘K
             </kbd>
-          </button>
+          </button>}
 
-          <button
+          {canManage && <button
             type="button"
             onClick={handleRefreshAll}
             disabled={refreshing}
@@ -232,7 +281,13 @@ export function App() {
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
             <span className="hidden sm:inline">{refreshing ? "Refreshing..." : "Refresh All"}</span>
             <span className="sm:hidden">{refreshing ? "..." : "Sync"}</span>
-          </button>
+          </button>}
+          {session.canSignOut && (
+            <button type="button" className="whitespace-nowrap px-2 text-xs font-semibold text-[#515D54] hover:text-[#111813]"
+              onClick={() => onSignOut().catch(() => notify("Sign-out failed."))}>
+              Sign out
+            </button>
+          )}
         </div>
       </header>
 
@@ -259,6 +314,8 @@ export function App() {
       <main className="min-h-0 flex-1 overflow-hidden">
         {tab === "report" && (
           <ReportWorkspace
+            canManage={canManage}
+            canBookmark={canBookmark}
             reports={reports}
             report={activeReport}
             bookmarks={bookmarks}
@@ -351,7 +408,7 @@ export function App() {
         className="no-print mobile-safe-bottom pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-3 pt-2 md:hidden"
       >
         <div className="pointer-events-auto flex max-w-full items-center gap-1 rounded-full bg-[#111813] p-1.5 shadow-[0_12px_30px_-8px_rgba(17,24,19,0.45)]">
-          {NAV_ITEMS.map((item) => {
+          {NAV_ITEMS.filter((item) => canManage || item.id === "report").map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
@@ -372,7 +429,7 @@ export function App() {
       </nav>
 
       {/* Command Palette */}
-      <CommandPalette
+      {canManage && <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         reports={reports}
@@ -388,7 +445,7 @@ export function App() {
         }}
         onNavigateTab={(next) => setTab(next)}
         onRefreshAll={handleRefreshAll}
-      />
+      />}
 
       {/* Crisp Status Toast */}
       {toast && (

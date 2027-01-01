@@ -10,3 +10,6 @@ data
 .gemini
 .opencode
 .codex
+.env.*
+*.pem
+*.key

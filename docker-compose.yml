@@ -3,36 +3,64 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: fair-bi:latest
-    container_name: fair-bi
+    image: fair-bi:local
     ports:
-      - "${PORT:-3000}:3000"
+      - "127.0.0.1:${PORT:-3000}:3000"
     environment:
-      - PORT=3000
-      - HOST=0.0.0.0
-      - FAIR_BI_DB_PATH=/data/fair-bi.duckdb
-      - FAIR_BI_AI_PROVIDER=${FAIR_BI_AI_PROVIDER:-litellm}
-      - FAIR_BI_AI_BASE_URL=${FAIR_BI_AI_BASE_URL:-http://litellm:4000/v1}
-      - FAIR_BI_AI_MODEL=${FAIR_BI_AI_MODEL:-gpt-4o-mini}
-      - FAIR_BI_AI_API_KEY=${FAIR_BI_AI_API_KEY:-}
-      - FAIR_BI_MCP_TOKEN=${FAIR_BI_MCP_TOKEN:-}
+      FAIR_BI_API_TOKEN: ${FAIR_BI_API_TOKEN:?Generate a unique workspace API token}
+      FAIR_BI_MCP_TOKEN: ${FAIR_BI_MCP_TOKEN:?Generate a unique MCP token}
+      FAIR_BI_EMBED_SECRET: ${FAIR_BI_EMBED_SECRET:?Generate a unique embed signing secret}
+      FAIR_BI_DATA_KEY: ${FAIR_BI_DATA_KEY:?Generate a 32-byte hexadecimal data key}
+      FAIR_BI_PUBLIC_ORIGIN: ${FAIR_BI_PUBLIC_ORIGIN:-}
+      FAIR_BI_ALLOWED_ORIGINS: ${FAIR_BI_ALLOWED_ORIGINS:-}
+      FAIR_BI_EMBED_FRAME_ORIGINS: ${FAIR_BI_EMBED_FRAME_ORIGINS:-}
+      FAIR_BI_ROLE_TOKENS: ${FAIR_BI_ROLE_TOKENS:-}
+      FAIR_BI_AI_PROVIDER: ${FAIR_BI_AI_PROVIDER:-litellm}
+      FAIR_BI_AI_BASE_URL: ${FAIR_BI_AI_BASE_URL:-http://litellm:4000/v1}
+      FAIR_BI_AI_MODEL: ${FAIR_BI_AI_MODEL:-gpt-4o-mini}
+      FAIR_BI_AI_API_KEY: ${FAIR_BI_AI_API_KEY:-}
+      FAIR_BI_OUTBOUND_PRIVATE_ORIGINS: ${FAIR_BI_OUTBOUND_PRIVATE_ORIGINS:-http://litellm:4000}
+      FAIR_BI_DB_CONNECTOR_HOSTS: ${FAIR_BI_DB_CONNECTOR_HOSTS:-}
+      FAIR_BI_TS_FETCH_ORIGINS: ${FAIR_BI_TS_FETCH_ORIGINS:-}
     volumes:
       - fair-bi-data:/data
+    networks:
+      - web
+      - ai
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2
     restart: unless-stopped
 
-  # Optional sidecar: run `docker compose --profile litellm up -d`
   litellm:
-    image: ghcr.io/berriai/litellm:main-latest
-    container_name: fair-bi-litellm
-    profiles: ["litellm"]
-    ports:
-      - "4000:4000"
+    image: ghcr.io/berriai/litellm:1.116.0@sha256:3da50b8ad7c69c7188b1da1bde3c42f0b60d87abdf4d931a374e916dfc041c31
+    profiles: [litellm]
+    networks: [ai]
     environment:
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      HOME: /tmp
+      LITELLM_OFFLINE_MODE: "true"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      LITELLM_MASTER_KEY: ${FAIR_BI_LITELLM_MASTER_KEY:-}
     command: ["--port", "4000", "--host", "0.0.0.0"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1536m
+    cpus: 2
     restart: unless-stopped
+
+networks:
+  web: {}
+  ai:
+    internal: true
 
 volumes:
   fair-bi-data:

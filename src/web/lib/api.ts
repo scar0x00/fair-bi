@@ -42,13 +42,25 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export type WorkspaceSession = { permission: RlsRole["permission"]; restricted: boolean; canSignOut: boolean };
+
 export const api = {
+  async session(): Promise<WorkspaceSession | null> {
+    const res = await fetch("/session");
+    if (res.status === 401) return null;
+    if (!res.ok) throw new Error("Could not load the workspace session.");
+    return res.json();
+  },
+  async login(token: string): Promise<WorkspaceSession | null> {
+    await request("/session", { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    return this.session();
+  },
+  logout: () => request("/session", { method: "DELETE" }),
   health: () =>
     request<{
       status: string;
       runtime: string;
       engine: string;
-      dbPath: string;
       tableCount: number;
       timestamp: string;
     }>("/api/health"),
@@ -166,16 +178,23 @@ export const api = {
   ) =>
     request<VisualQueryResponse>("/api/visuals/query", {
       method: "POST",
-      body: JSON.stringify({ visual, filters, roleId: ctx?.roleId ?? null, embedToken: ctx?.embedToken ?? null }),
+      body: JSON.stringify(ctx?.embedToken
+        ? { visualId: visual.id, filters, embedToken: ctx.embedToken }
+        : { visual, filters, roleId: ctx?.roleId ?? null }),
     }),
   getSlicerValues: (
     tableName: string,
     column: string,
-    ctx?: { roleId?: string | null; embedToken?: string | null }
+    ctx?: { roleId?: string | null }
   ) =>
     request<{ values: (string | number)[] }>("/api/slicers/values", {
       method: "POST",
-      body: JSON.stringify({ tableName, column, roleId: ctx?.roleId ?? null, embedToken: ctx?.embedToken ?? null }),
+      body: JSON.stringify({ tableName, column, roleId: ctx?.roleId ?? null }),
+    }),
+
+  getEmbedSlicerValues: (slicerId: string, embedToken: string) =>
+    request<{ values: (string | number)[] }>("/api/slicers/values", {
+      method: "POST", body: JSON.stringify({ slicerId, embedToken }),
     }),
 
   // External Connectors

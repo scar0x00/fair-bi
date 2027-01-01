@@ -1,241 +1,169 @@
-import fs from "node:fs";
-import path from "node:path";
 import crypto from "node:crypto";
-import { FairBIDatabase, escapeSqlLiteral, quoteIdent, sanitizeIdentifier } from "../db/duckdb";
+import { getQuickJS } from "quickjs-emscripten";
+import { z } from "zod";
+import { FairBIDatabase, escapeSqlLiteral, quoteIdent, sanitizeIdentifier, MAX_DATA_ROWS } from "../db/duckdb";
+import { outboundUrl, originList, safeFetch } from "./safeFetch";
 import type { QueryExecutionResult, TableColumn } from "@shared/types";
 
-interface RpcSession {
-  token: string;
-}
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const transpiler = new Bun.Transpiler({ loader: "ts", target: "browser" });
+const sandboxModules = Promise.all(["querySdk", "workerHarness"].map(async (name) =>
+  transpiler.transformSync(await Bun.file(`${import.meta.dir}/${name}.ts`).text())
+));
+const sandboxOutput = z.object({
+  rows: z.array(z.record(z.string(), z.unknown())).max(MAX_DATA_ROWS),
+  logs: z.array(z.string().max(1024)).max(100),
+});
+
+type QueryOptions = {
+  code: string;
+  targetTable: string;
+  queryId?: string;
+  displayName?: string;
+  params?: Record<string, unknown>;
+  persist?: boolean;
+};
 
 export class BunQueryEngine {
-  private db: FairBIDatabase;
-  private rpcServer: ReturnType<typeof Bun.serve> | null = null;
-  private rpcPort = 0;
-  private activeTokens = new Set<string>();
-  private readonly timeoutMs: number;
+  private running = 0;
+  private readonly active = new Set<AbortController>();
 
-  constructor(db: FairBIDatabase, timeoutMs = 20_000) {
-    this.db = db;
-    this.timeoutMs = timeoutMs;
-  }
+  constructor(private db: FairBIDatabase, private readonly timeoutMs = 15_000) {}
 
-  private ensureRpcBridge(): void {
-    if (this.rpcServer) return;
-
-    this.rpcServer = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: async (req) => {
-        const token = req.headers.get("x-fair-bi-token");
-        if (!token || !this.activeTokens.has(token)) {
-          return Response.json({ ok: false, error: "Unauthorized RPC token" }, { status: 401 });
-        }
-
-        try {
-          const body = (await req.json()) as { action: string; tableName?: string; query?: string };
-          if (body.action === "tables") {
-            const tables = await this.db.listUserTables();
-            return Response.json({ ok: true, data: tables });
-          }
-
-          if (body.action === "table") {
-            const safeName = sanitizeIdentifier(body.tableName ?? "");
-            const qTable = quoteIdent(safeName);
-            const rows = await this.db.query(`SELECT * FROM ${qTable}`);
-            return Response.json({ ok: true, data: rows });
-          }
-
-          if (body.action === "sql") {
-            const sql = (body.query ?? "").trim();
-            if (!/^(SELECT|WITH|DESCRIBE|SHOW|SUMMARIZE)\b/i.test(sql)) {
-              return Response.json(
-                { ok: false, error: "ctx.sql() only permits read-only SELECT/WITH/DESCRIBE/SUMMARIZE queries." },
-                { status: 400 }
-              );
-            }
-            const rows = await this.db.query(sql);
-            return Response.json({ ok: true, data: rows });
-          }
-
-          return Response.json({ ok: false, error: `Unknown RPC action: ${body.action}` }, { status: 400 });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          return Response.json({ ok: false, error: msg }, { status: 500 });
-        }
-      },
+  private async runSandbox(code: string, params: Record<string, unknown>, signal: AbortSignal) {
+    const deadline = performance.now() + this.timeoutMs;
+    const [quickjs, [sdk, harness]] = await Promise.all([getQuickJS(), sandboxModules]);
+    const runtime = quickjs.newRuntime();
+    runtime.setMemoryLimit(64 * 1024 * 1024);
+    runtime.setMaxStackSize(512 * 1024);
+    runtime.setInterruptHandler(() => performance.now() >= deadline || signal.aborted);
+    const modules = new Map([
+      ["fair-bi/query", sdk],
+      ["fair-bi/harness", harness],
+      ["fair-bi/user", transpiler.transformSync(code)],
+    ]);
+    runtime.setModuleLoader((name) => {
+      const source = modules.get(name);
+      if (source === undefined) throw new Error("Module is outside the query SDK.");
+      return source;
     });
+    const vm = runtime.newContext();
+    const tasks = new Set<Promise<void>>();
+    let calls = 0;
+    try {
+      vm.newString(JSON.stringify(params)).consume((handle) => vm.setProp(vm.global, "fairBiParams", handle));
+      vm.newFunction("fairBiCall", (action, input) => {
+        const name = vm.typeof(action) === "string" ? vm.getString(action) : "";
+        const value = vm.typeof(input) === "string" ? vm.getString(input) : "";
+        if (++calls > 32 || value.length > 16_384 || signal.aborted) {
+          return { error: vm.newError("Query callback limit reached.") };
+        }
+        const deferred = vm.newPromise();
+        const task = this.callSandbox(name, value, signal).then((result) => {
+          const json = JSON.stringify(result);
+          if (Buffer.byteLength(json) > MAX_OUTPUT_BYTES) throw new Error("Callback response too large.");
+          if (!signal.aborted) vm.newString(json).consume((resultHandle) => deferred.resolve(resultHandle));
+        }).catch(() => {
+          if (!signal.aborted) vm.newError("Query data request failed.").consume((error) => deferred.reject(error));
+        }).finally(() => {
+          if (deferred.alive) deferred.dispose();
+          tasks.delete(task);
+        });
+        tasks.add(task);
+        return deferred.handle.dup();
+      }).consume((handle) => vm.setProp(vm.global, "fairBiCall", handle));
 
-    this.rpcPort = this.rpcServer.port ?? 0;
+      const result = vm.unwrapResult(vm.evalCode(
+        'import("fair-bi/harness").then((harness) => harness.run(() => import("fair-bi/user")))'
+      ));
+      try {
+        while (!signal.aborted && performance.now() < deadline) {
+          vm.unwrapResult(runtime.executePendingJobs(256));
+          const state = vm.getPromiseState(result);
+          if (state.type === "fulfilled") {
+            return state.value.consume((value) => {
+              const output = vm.getString(value);
+              if (Buffer.byteLength(output) > MAX_OUTPUT_BYTES) throw new Error("Query output too large.");
+              return sandboxOutput.parse(JSON.parse(output));
+            });
+          }
+          if (state.type === "rejected") {
+            state.error.dispose();
+            throw new Error("Query failed in the sandbox.");
+          }
+          if (!runtime.hasPendingJob()) {
+            if (!tasks.size) throw new Error("Query did not return a result.");
+            await Promise.race(tasks);
+          }
+        }
+        throw new Error("Query execution timed out.");
+      } finally {
+        result.dispose();
+      }
+    } finally {
+      // Callbacks may still be returning from bounded SQL or HTTP I/O.
+      await Promise.allSettled(tasks);
+      vm.dispose();
+      runtime.dispose();
+    }
   }
 
-  /**
-   * Executes a TypeScript query inside an isolated Bun subprocess,
-   * optionally materializes its output directly into a DuckDB table,
-   * and records run telemetry in `_bi_query_runs`.
-   */
-  async execute(options: {
-    code: string;
-    targetTable: string;
-    queryId?: string;
-    displayName?: string;
-    params?: Record<string, unknown>;
-    persist?: boolean;
-  }): Promise<QueryExecutionResult> {
-    this.ensureRpcBridge();
+  private async callSandbox(name: string, value: string, signal: AbortSignal) {
+    if (name === "tables") return this.db.listUserTables();
+    if (name === "table") {
+      return this.db.readOnlySql(`SELECT * FROM ${quoteIdent(sanitizeIdentifier(value))}`, MAX_DATA_ROWS);
+    }
+    if (name === "sql") return this.db.readOnlySql(value, MAX_DATA_ROWS);
+    if (name === "fetchJson") {
+      const url = outboundUrl(value);
+      if (!originList(process.env.FAIR_BI_TS_FETCH_ORIGINS).has(url.origin)) throw new Error("Query origin is not approved.");
+      const response = await safeFetch(url.href, { signal });
+      if (!response.ok) throw new Error("Query HTTP request failed.");
+      return response.json();
+    }
+    throw new Error("Unknown query callback.");
+  }
 
+  async execute(options: QueryOptions): Promise<QueryExecutionResult> {
     const start = performance.now();
     const targetTable = sanitizeIdentifier(options.targetTable || "query_result");
-    const runId = crypto.randomUUID();
-    const token = crypto.randomBytes(24).toString("hex");
-    this.activeTokens.add(token);
+    const duration = () => Math.round((performance.now() - start) * 10) / 10;
+    const failure = (error: string): QueryExecutionResult => ({
+      queryId: options.queryId, targetTable, status: "error", durationMs: duration(),
+      rowCount: 0, columns: [], previewRows: [], logs: [], error,
+    });
+    if (this.running >= 2) return failure("Query concurrency limit reached.");
+    if (Buffer.byteLength(options.code) > 128 * 1024) return failure("Query source exceeds the size limit.");
 
-    const runDir = path.resolve(process.cwd(), "data", ".tmp", `run_${runId}`);
-    fs.mkdirSync(runDir, { recursive: true });
-    const userModulePath = path.join(runDir, "query.ts");
-    const outputFilePath = path.join(runDir, "output.json");
-    const harnessPath = path.resolve(import.meta.dir, "workerHarness.ts");
-
-    // Rewrite optional virtual import `fair-bi/query` to our real SDK module so users get ergonomic types
-    const sdkImportPath = path.resolve(import.meta.dir, "querySdk.ts");
-    const transformedCode = options.code.replace(
-      /from\s+["']fair-bi\/query["']/g,
-      `from ${JSON.stringify(sdkImportPath)}`
-    );
-
-    await Bun.write(userModulePath, transformedCode);
-
-    let stderrText = "";
-    let timedOut = false;
-
+    this.running++;
+    const controller = new AbortController();
+    this.active.add(controller);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(this.timeoutMs)]);
     try {
-      const bunBin = process.execPath || "bun";
-      const proc = Bun.spawn([bunBin, "run", harnessPath], {
-        cwd: runDir,
-        env: {
-          PATH: process.env.PATH ?? "",
-          HOME: process.env.HOME ?? "/tmp",
-          FAIR_BI_RPC_URL: `http://127.0.0.1:${this.rpcPort}/rpc`,
-          FAIR_BI_RPC_TOKEN: token,
-          FAIR_BI_USER_MODULE: userModulePath,
-          FAIR_BI_OUTPUT_FILE: outputFilePath,
-          FAIR_BI_PARAMS_JSON: JSON.stringify(options.params ?? {}),
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          proc.kill();
-        } catch {
-          // ignore
-        }
-      }, this.timeoutMs);
-
-      const exitCode = await proc.exited;
-      clearTimeout(timer);
-      stderrText = await new Response(proc.stderr).text();
-
-      const durationMs = Math.round((performance.now() - start) * 10) / 10;
-
-      if (timedOut) {
-        const error = `Query timed out after ${this.timeoutMs / 1000}s`;
-        await this.recordRun(options.queryId, targetTable, "error", durationMs, 0, [], error);
-        return {
-          queryId: options.queryId,
-          targetTable,
-          status: "error",
-          durationMs,
-          rowCount: 0,
-          columns: [],
-          previewRows: [],
-          logs: [],
-          error,
-        };
-      }
-
-      if (!fs.existsSync(outputFilePath)) {
-        const error = stderrText.trim() || `Bun runtime exited with code ${exitCode}`;
-        await this.recordRun(options.queryId, targetTable, "error", durationMs, 0, [], error);
-        return {
-          queryId: options.queryId,
-          targetTable,
-          status: "error",
-          durationMs,
-          rowCount: 0,
-          columns: [],
-          previewRows: [],
-          logs: [],
-          error,
-        };
-      }
-
-      const payload = JSON.parse(await Bun.file(outputFilePath).text()) as {
-        ok: boolean;
-        rows?: Record<string, unknown>[];
-        logs?: string[];
-        error?: string;
-      };
-
-      const logs = payload.logs ?? [];
-
-      if (!payload.ok || !payload.rows) {
-        const error = payload.error || stderrText.trim() || "Unknown query error";
-        await this.recordRun(options.queryId, targetTable, "error", durationMs, 0, logs, error);
-        return {
-          queryId: options.queryId,
-          targetTable,
-          status: "error",
-          durationMs,
-          rowCount: 0,
-          columns: [],
-          previewRows: [],
-          logs,
-          error,
-        };
-      }
-
-      const rows = payload.rows;
+      const { rows, logs } = await this.runSandbox(options.code, options.params ?? {}, signal);
       let columns: TableColumn[] = [];
-      let rowCount = rows.length;
-
       if (options.persist !== false) {
         const persisted = await this.db.persistRowsToTable(targetTable, rows, {
-          displayName: options.displayName,
-          sourceType: "query",
-          queryId: options.queryId ?? null,
+          displayName: options.displayName, sourceType: "query", queryId: options.queryId ?? null,
         });
         columns = persisted.columns;
-        rowCount = persisted.rowCount;
       } else if (rows.length > 0) {
-        columns = Object.keys(rows[0]).map((k) => ({
-          name: k,
-          type: typeof rows[0][k] === "number" ? "DOUBLE" : typeof rows[0][k] === "boolean" ? "BOOLEAN" : "VARCHAR",
+        columns = Object.keys(rows[0]).map((name) => ({
+          name, type: typeof rows[0][name] === "number" ? "DOUBLE" : typeof rows[0][name] === "boolean" ? "BOOLEAN" : "VARCHAR",
         }));
       }
-
-      const totalDurationMs = Math.round((performance.now() - start) * 10) / 10;
-      await this.recordRun(options.queryId, targetTable, "success", totalDurationMs, rowCount, logs, null);
-
+      await this.recordRun(options.queryId, targetTable, "success", duration(), rows.length, logs, null);
       return {
-        queryId: options.queryId,
-        targetTable,
-        status: "success",
-        durationMs: totalDurationMs,
-        rowCount,
-        columns,
-        previewRows: rows.slice(0, 100),
-        logs,
+        queryId: options.queryId, targetTable, status: "success", durationMs: duration(),
+        rowCount: rows.length, columns, previewRows: rows.slice(0, 100), logs,
       };
+    } catch {
+      const result = failure(signal.aborted ? "Query execution timed out." : "Sandboxed query could not be executed.");
+      await this.recordRun(options.queryId, targetTable, "error", result.durationMs, 0, [], result.error ?? null);
+      return result;
     } finally {
-      this.activeTokens.delete(token);
-      try {
-        fs.rmSync(runDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup errors
-      }
+      this.active.delete(controller);
+      this.running--;
     }
   }
 
@@ -251,7 +179,7 @@ export class BunQueryEngine {
     if (!queryId) return;
     const now = new Date().toISOString();
     const runId = crypto.randomUUID();
-    await this.db.exec(`
+    await this.db.metadataExec(`
       INSERT INTO _bi_query_runs (id, query_id, target_table, status, duration_ms, row_count, logs_json, error, executed_at)
       VALUES (
         ${escapeSqlLiteral(runId)},
@@ -265,7 +193,7 @@ export class BunQueryEngine {
         ${escapeSqlLiteral(now)}
       )
     `);
-    await this.db.exec(`
+    await this.db.metadataExec(`
       UPDATE _bi_queries
       SET last_run_at = ${escapeSqlLiteral(now)},
           last_duration_ms = ${durationMs},
@@ -278,7 +206,6 @@ export class BunQueryEngine {
   }
 
   stop(): void {
-    this.rpcServer?.stop(true);
-    this.rpcServer = null;
+    for (const controller of this.active) controller.abort();
   }
 }

@@ -34,6 +34,8 @@ import { VisualCard } from "./VisualCard";
 import { VisualInspector } from "./VisualInspector";
 
 interface ReportWorkspaceProps {
+  canManage: boolean;
+  canBookmark: boolean;
   reports: Report[];
   report: Report | null;
   bookmarks: Bookmark[];
@@ -52,6 +54,8 @@ interface ReportWorkspaceProps {
 }
 
 export function ReportWorkspace({
+  canManage,
+  canBookmark,
   reports,
   report,
   bookmarks,
@@ -141,6 +145,7 @@ export function ReportWorkspace({
       <div className="flex h-full items-center justify-center p-12 text-center">
         <div className="max-w-sm space-y-3">
           <h2 className="text-lg font-semibold text-[#111813]">No report selected</h2>
+          {canManage && <>
           <p className="text-sm text-[#515D54]">Create a report to start building interactive ECharts visuals.</p>
           <button
             type="button"
@@ -149,6 +154,7 @@ export function ReportWorkspace({
           >
             <Plus className="h-4 w-4" /> New Report
           </button>
+          </>}
         </div>
       </div>
     );
@@ -371,14 +377,14 @@ export function ReportWorkspace({
                   </option>
                 ))}
               </select>
-              <button
+              {canManage && <button
                 type="button"
                 title="Create new report"
                 onClick={onCreateReport}
                 className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[#E4E8E0] bg-white text-[#515D54] hover:bg-[#F1F3EE] hover:text-[#111813] sm:flex"
               >
                 <Plus className="h-3.5 w-3.5" />
-              </button>
+              </button>}
             </div>
           )}
 
@@ -399,7 +405,7 @@ export function ReportWorkspace({
           )}
 
           {/* Bookmarks Toggle (Desktop) */}
-          <button
+          {canBookmark && <button
             type="button"
             onClick={() => setShowBookmarks((v) => !v)}
             className={`hidden shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12px] font-semibold transition-colors md:inline-flex ${
@@ -410,7 +416,7 @@ export function ReportWorkspace({
           >
             <BookmarkIcon className="h-3.5 w-3.5" />
             <span>Bookmarks ({reportBookmarks.length})</span>
-          </button>
+          </button>}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
@@ -475,7 +481,7 @@ export function ReportWorkspace({
             <Download className="h-3.5 w-3.5" />
           </button>
 
-          <label
+          {canManage && <label
             title="Import report JSON"
             className="hidden h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[#E4E8E0] bg-white text-[#515D54] hover:bg-[#F1F3EE] hover:text-[#111813] lg:flex"
           >
@@ -490,9 +496,9 @@ export function ReportWorkspace({
                 e.target.value = "";
               }}
             />
-          </label>
+          </label>}
 
-          <button
+          {canManage && <button
             type="button"
             onClick={() => {
               setEditMode((v) => !v);
@@ -516,7 +522,7 @@ export function ReportWorkspace({
                 <span className="sm:hidden">Edit</span>
               </>
             )}
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -525,7 +531,8 @@ export function ReportWorkspace({
         pageId={activePage.id}
         activeRoleId={activeRoleId}
         measures={measures}
-        onPinVisual={handlePinAskVisual}
+        canManage={canManage}
+        onPinVisual={canManage ? handlePinAskVisual : undefined}
         onNotify={onNotify}
       />
 

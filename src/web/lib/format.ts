@@ -1,3 +1,4 @@
+import { csvCell } from "@shared/csv";
 import type { NumberFormat } from "@shared/types";
 
 export function formatValue(val: unknown, format: NumberFormat = "number"): string {
@@ -62,18 +63,9 @@ export function downloadCsv(filename: string, rows: Record<string, unknown>[]): 
   if (!rows.length) return;
   const headers = Object.keys(rows[0]);
   const csv = [
-    headers.join(","),
-    ...rows.map((r) =>
-      headers
-        .map((h) => {
-          const v = r[h];
-          if (v == null) return "";
-          const s = String(v);
-          return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-        })
-        .join(",")
-    ),
-  ].join("\n");
+    headers.map(csvCell).join(","),
+    ...rows.map((row) => headers.map((header) => csvCell(row[header])).join(",")),
+  ].join("\r\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -81,4 +73,10 @@ export function downloadCsv(filename: string, rows: Record<string, unknown>[]): 
   a.download = filename.endsWith(".csv") ? filename : `${filename}.csv`;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+export function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[character]!);
 }

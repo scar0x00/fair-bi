@@ -1,154 +1,45 @@
-import { DataFrame, dateHelpers, mathHelpers, parseCsvText, type QueryContext, type RowRecord } from "./querySdk";
+import { DataFrame, dateHelpers, mathHelpers, parseCsvText, type QueryContext, type RowRecord } from "fair-bi/query";
 
-const rpcUrl = process.env.FAIR_BI_RPC_URL;
-const rpcToken = process.env.FAIR_BI_RPC_TOKEN;
-const userModulePath = process.env.FAIR_BI_USER_MODULE;
-const outputFilePath = process.env.FAIR_BI_OUTPUT_FILE;
-const paramsJson = process.env.FAIR_BI_PARAMS_JSON ?? "{}";
+// These globals are supplied only inside the QuickJS runtime.
+declare const fairBiCall: (action: string, input: string) => Promise<string>;
+declare const fairBiParams: string;
 
-if (!rpcUrl || !rpcToken || !userModulePath || !outputFilePath) {
-  console.error("Missing required Fair BI worker environment variables.");
-  process.exit(2);
-}
+export async function run(load: () => Promise<{ default?: unknown; query?: unknown }>) {
+  const logs: string[] = [];
+  const log = (...args: unknown[]) => {
+    if (logs.length < 100) logs.push(args.map((value) => String(value)).join(" ").slice(0, 1024));
+  };
+  globalThis.console = { log, warn: log, error: log } as Console;
 
-const capturedLogs: string[] = [];
-const originalLog = console.log;
-const originalWarn = console.warn;
-
-function formatArgs(args: unknown[]): string {
-  return args
-    .map((a) => {
-      if (typeof a === "string") return a;
-      try {
-        return JSON.stringify(a);
-      } catch {
-        return String(a);
-      }
-    })
-    .join(" ");
-}
-
-console.log = (...args: unknown[]) => {
-  if (capturedLogs.length < 200) {
-    capturedLogs.push(formatArgs(args));
+  async function call<T>(action: string, input = ""): Promise<T> {
+    return JSON.parse(await fairBiCall(action, input)) as T;
   }
-};
-console.warn = (...args: unknown[]) => {
-  if (capturedLogs.length < 200) {
-    capturedLogs.push(`[warn] ${formatArgs(args)}`);
-  }
-};
 
-async function callRpc<T>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
-  const res = await fetch(rpcUrl!, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-fair-bi-token": rpcToken!,
+  const ctx: QueryContext = {
+    table: (tableName) => call("table", tableName),
+    async df(tableName) {
+      return new DataFrame(await call("table", tableName));
     },
-    body: JSON.stringify({ action, ...payload }),
-  });
+    from: (rows) => new DataFrame(rows),
+    tables: () => call("tables"),
+    sql: (sql) => call("sql", sql),
+    fetchJson: (url, init) => {
+      if (init && Object.keys(init).length) throw new Error("Sandboxed fetchJson only supports GET.");
+      return call("fetchJson", url);
+    },
+    parseCsv: parseCsvText,
+    params: JSON.parse(fairBiParams),
+    math: mathHelpers,
+    date: dateHelpers,
+  };
 
-  const data = (await res.json()) as { ok: boolean; data?: T; error?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error ?? `RPC error (${res.status})`);
-  }
-  return data.data as T;
+  const mod = await load();
+  const entry = mod.default ?? mod.query;
+  const output = typeof entry === "function" ? await entry(ctx) : await entry;
+  const rows: RowRecord[] = output instanceof DataFrame ? output.toArray()
+    : Array.isArray(output) ? output.map((item, index) =>
+      item !== null && typeof item === "object" && !Array.isArray(item) ? item : { index, value: item })
+    : output !== null && typeof output === "object" ? [output as RowRecord] : [];
+  if (rows.length > 50_000) throw new Error("Too many output rows.");
+  return JSON.stringify({ rows, logs });
 }
-
-let parsedParams: Record<string, unknown> = {};
-try {
-  parsedParams = JSON.parse(paramsJson);
-} catch {
-  parsedParams = {};
-}
-
-const ctx: QueryContext = {
-  async table<T extends RowRecord = RowRecord>(tableName: string): Promise<T[]> {
-    return callRpc<T[]>("table", { tableName });
-  },
-  async df<T extends RowRecord = RowRecord>(tableName: string): Promise<DataFrame<T>> {
-    const rows = await callRpc<T[]>("table", { tableName });
-    return new DataFrame(rows);
-  },
-  from<T extends RowRecord = RowRecord>(rows: T[]): DataFrame<T> {
-    return new DataFrame(rows);
-  },
-  async tables(): Promise<string[]> {
-    return callRpc<string[]>("tables");
-  },
-  async sql<T extends RowRecord = RowRecord>(query: string): Promise<T[]> {
-    return callRpc<T[]>("sql", { query });
-  },
-  async fetchJson<T = unknown>(url: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(url, init);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} fetching ${url}`);
-    }
-    return (await res.json()) as T;
-  },
-  parseCsv: parseCsvText,
-  params: parsedParams,
-  math: mathHelpers,
-  date: dateHelpers,
-};
-
-async function run() {
-  try {
-    const mod = await import(userModulePath!);
-    let rawOutput: unknown;
-
-    if (typeof mod.default === "function") {
-      rawOutput = await mod.default(ctx);
-    } else if (typeof mod.query === "function") {
-      rawOutput = await mod.query(ctx);
-    } else if (mod.default !== undefined) {
-      rawOutput = await Promise.resolve(mod.default);
-    } else {
-      throw new Error(
-        "TypeScript query must export a default function: `export default async function query(ctx) { ... }`"
-      );
-    }
-
-    let rows: RowRecord[];
-    if (rawOutput instanceof DataFrame) {
-      rows = rawOutput.toArray();
-    } else if (Array.isArray(rawOutput)) {
-      rows = rawOutput.map((item, idx) => {
-        if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-          return item as RowRecord;
-        }
-        return { index: idx, value: item };
-      });
-    } else if (rawOutput !== null && typeof rawOutput === "object") {
-      rows = [rawOutput as RowRecord];
-    } else {
-      throw new Error("Query must return an array of objects (rows) or a DataFrame.");
-    }
-
-    await Bun.write(
-      outputFilePath!,
-      JSON.stringify({
-        ok: true,
-        rows,
-        logs: capturedLogs,
-      })
-    );
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    await Bun.write(
-      outputFilePath!,
-      JSON.stringify({
-        ok: false,
-        error: message,
-        logs: capturedLogs,
-      })
-    );
-    process.exitCode = 1;
-  } finally {
-    console.log = originalLog;
-    console.warn = originalWarn;
-  }
-}
-
-await run();
