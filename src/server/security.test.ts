@@ -174,6 +174,7 @@ describe("Authenticated workspace", () => {
     expect((await select.json()).rows).toEqual([{ label: "a;b" }]);
     expect((await post("/api/sql", { sql: "SELECT 1; SELECT 2" }, apiToken)).status).toBe(400);
     expect((await post("/api/sql", { sql: "SELECT * FROM _bi_settings" }, apiToken)).status).toBe(400);
+    expect((await post("/api/sql", { sql: "SELECT current_setting('secret_directory')" }, apiToken)).status).toBe(400);
     expect((await post("/api/visuals/query", { visual: { ...visual, limit: 0 } }, apiToken)).status).toBe(400);
     expect((await post("/api/measures", { name: "Rows", tableName: "quarters", kind: "ts", expression: "rows.length" }, apiToken)).status).toBe(400);
     expect((await post("/api/datasets/import", { name: "invalid", format: "json", content: [1] }, apiToken)).status).toBe(400);
@@ -279,6 +280,16 @@ test("uses bounded measures and escapes CSV and tooltip text", () => {
   const option = buildEChartsOption(visual, [{ x: "A & B < C", y_0: 1 }], []);
   const tooltip = option.tooltip as { formatter: (input: unknown) => string };
   expect(tooltip.formatter({ name: "A & B < C", value: 1, percent: 100 })).toContain("A &amp; B &lt; C");
+
+  const treemap = buildEChartsOption({ ...visual, id: "treemap", type: "treemap" }, [{ x: "R&D <1>", y_0: 1 }], []);
+  const treemapSeries = (treemap.series as { label: { formatter: (input: unknown) => string } }[])[0];
+  expect(treemapSeries.label.formatter({ name: "R&D <1>", value: 1 })).toBe("R&D <1>\n1");
+  expect((treemap.tooltip as { formatter: (input: unknown) => string }).formatter({ name: "R&D <1>", value: 1 })).toContain("R&amp;D &lt;1&gt;");
+
+  const funnel = buildEChartsOption({ ...visual, id: "funnel", type: "funnel" }, [{ x: "R&D <1>", y_0: 1 }], []);
+  const funnelSeries = (funnel.series as { label: { formatter: (input: unknown) => string } }[])[0];
+  expect(funnelSeries.label.formatter({ name: "R&D <1>", value: 1 })).toBe("R&D <1> · 1");
+  expect((funnel.tooltip as { formatter: (input: unknown) => string }).formatter({ name: "R&D <1>", value: 1 })).toContain("R&amp;D &lt;1&gt;");
 });
 
 test("imports a Parquet connector through a bounded outbound request and private ingest", async () => {

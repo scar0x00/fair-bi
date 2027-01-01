@@ -2,7 +2,7 @@ import type { DuckDBConnection } from "@duckdb/node-api";
 import { HttpError } from "../httpError";
 
 const tableFunctions = new Set(["range", "generate_series", "unnest"]);
-const blockedFunctions = /^(?:read_|scan_|glob$|query$|query_table$|json_execute|nextval$|setseed$|getenv$|which_secret$)/i;
+const blockedFunctions = /^(?:read_|scan_|glob$|query$|query_table$|json_execute|nextval$|setseed$|getenv$|which_secret$|current_setting$)/i;
 const reservedName = /^\s*"?_bi_/i;
 
 // DuckDB parses the same dialect it executes. The serialized AST excludes non-SELECT

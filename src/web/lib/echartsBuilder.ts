@@ -223,7 +223,7 @@ export function buildEChartsOption(
             fontFamily: FONT,
             formatter: (params: unknown) => {
               const p = params as { name: string; value: number };
-              return `${escapeHtml(p.name)}\n${formatAxisNumber(p.value, fmt)}`;
+              return `${p.name}\n${formatAxisNumber(p.value, fmt)}`;
             },
           },
           data,
@@ -267,7 +267,7 @@ export function buildEChartsOption(
             fontWeight: 600,
             formatter: (params: unknown) => {
               const p = params as { name: string; value: number };
-              return `${escapeHtml(p.name)} · ${formatAxisNumber(p.value, fmt)}`;
+              return `${p.name} · ${formatAxisNumber(p.value, fmt)}`;
             },
           },
           data,
