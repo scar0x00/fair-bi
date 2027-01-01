@@ -1,4 +1,5 @@
 import { DuckDBInstance, type DuckDBConnection, type DuckDBValue, type DuckDBResultReader } from "@duckdb/node-api";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { HttpError } from "../httpError";
@@ -8,6 +9,7 @@ import path from "node:path";
 import type { ColumnProfile, TableColumn } from "@shared/types";
 
 export const MAX_DATA_ROWS = 50_000;
+export const BLANK_REPORT_INSTANCE_PATTERN = String.raw`[[:space:]\p{Z}\x{FEFF}]*`;
 
 export const lockedDuckDBOptions = {
   enable_external_access: "false",
@@ -77,6 +79,12 @@ export function normalizeJsonValue(v: unknown): unknown {
   return v;
 }
 
+export interface MetadataTransaction {
+  exec(sql: string, params?: DuckDBValue[]): Promise<void>;
+  query<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T[]>;
+  one<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T | null>;
+}
+
 export class FairBIDatabase {
   private instance!: DuckDBInstance;
   private conn!: DuckDBConnection;
@@ -84,6 +92,7 @@ export class FairBIDatabase {
   private metadataInstance!: DuckDBInstance;
   private metadataConn!: DuckDBConnection;
   private writeQueue: Promise<unknown> = Promise.resolve();
+  private readonly metadataTransactionScope = new AsyncLocalStorage<{ active: boolean }>();
 
   constructor(dbPath?: string) {
     const configured = dbPath ?? process.env.FAIR_BI_DB_PATH ?? "data/fair-bi.duckdb";
@@ -153,6 +162,10 @@ export class FairBIDatabase {
   }
 
   private async enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.metadataTransactionScope.getStore()?.active) {
+      // A queued call from the callback would wait for its own transaction.
+      throw new Error("Use the transaction handle for database operations inside a metadata transaction.");
+    }
     const prev = this.writeQueue;
     let release!: () => void;
     this.writeQueue = new Promise<void>((resolve) => {
@@ -190,6 +203,43 @@ export class FairBIDatabase {
 
   async metadataOne<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T | null> {
     return (await this.metadataQuery<T>(sql, params))[0] ?? null;
+  }
+
+  async metadataTransaction<T>(fn: (tx: MetadataTransaction) => T | Promise<T>): Promise<T> {
+    return this.enqueue(async () => {
+      const conn = await this.metadataInstance.connect();
+      const scope = { active: true };
+      let pending: Promise<unknown> = Promise.resolve();
+      const execute = <R>(operation: () => Promise<R>): Promise<R> => {
+        if (!scope.active) return Promise.reject(new Error("Metadata transaction has ended."));
+        const result = pending.then(operation);
+        pending = result;
+        // Track failures even if the callback returns before awaiting a statement.
+        void result.catch(() => {});
+        return result;
+      };
+      const tx: MetadataTransaction = {
+        exec: (sql, params) => execute(async () => {
+          await conn.run(sql, params);
+        }),
+        query: <R>(sql: string, params?: DuckDBValue[]) => execute(() => this.read<R>(conn, sql, params)),
+        one: <R>(sql: string, params?: DuckDBValue[]) =>
+          execute(async () => (await this.read<R>(conn, sql, params))[0] ?? null),
+      };
+      try {
+        await conn.run("BEGIN TRANSACTION");
+        const result = await this.metadataTransactionScope.run(scope, fn, tx);
+        scope.active = false;
+        await pending;
+        await conn.run("COMMIT");
+        return result;
+      } finally {
+        scope.active = false;
+        await pending.catch(() => {});
+        // Disconnecting rolls back uncommitted work, including after a failed commit.
+        conn.closeSync();
+      }
+    });
   }
 
   private async read<T>(conn: DuckDBConnection, sql: string, params?: DuckDBValue[]) {
@@ -305,8 +355,10 @@ export class FairBIDatabase {
         description VARCHAR DEFAULT '',
         definition_json VARCHAR NOT NULL,
         created_at VARCHAR NOT NULL,
-        updated_at VARCHAR NOT NULL
+        updated_at VARCHAR NOT NULL,
+        instance_id VARCHAR
       );
+      ALTER TABLE _bi_reports ADD COLUMN IF NOT EXISTS instance_id VARCHAR;
 
       CREATE TABLE IF NOT EXISTS _bi_bookmarks (
         id VARCHAR PRIMARY KEY,
@@ -385,11 +437,13 @@ export class FairBIDatabase {
         token VARCHAR NOT NULL UNIQUE,
         name VARCHAR NOT NULL,
         report_id VARCHAR NOT NULL,
+        report_instance_id VARCHAR,
         role_id VARCHAR,
         allow_filters BOOLEAN DEFAULT TRUE,
         expires_at VARCHAR,
         created_at VARCHAR NOT NULL
       );
+      ALTER TABLE _bi_embeds ADD COLUMN IF NOT EXISTS report_instance_id VARCHAR;
 
       CREATE TABLE IF NOT EXISTS _bi_settings (
         key VARCHAR PRIMARY KEY,
@@ -397,6 +451,11 @@ export class FairBIDatabase {
         updated_at VARCHAR NOT NULL
       );
     `);
+
+    await conn.run(
+      "UPDATE _bi_reports SET instance_id = uuid()::VARCHAR WHERE instance_id IS NULL OR regexp_full_match(instance_id, ?)",
+      [BLANK_REPORT_INSTANCE_PATTERN]
+    );
   }
 
   async persistRowsToTable(

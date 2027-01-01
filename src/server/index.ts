@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { MAX_DATA_ROWS, FairBIDatabase, escapeSqlLiteral, quoteIdent, sanitizeIdentifier } from "./db/duckdb";
+import { deleteReport, saveReport } from "./db/reports";
 import { BunQueryEngine } from "./engine/bunQueryEngine";
 import { VisualQueryEngine } from "./engine/visualQueryEngine";
 import { AutomationEngine } from "./engine/automation";
@@ -968,43 +969,21 @@ export async function createFairBIServer(options?: {
             },
           ],
         };
-        await db.metadataExec(`
-          INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
-          VALUES (
-            ${escapeSqlLiteral(report.id)},
-            ${escapeSqlLiteral(report.name)},
-            ${escapeSqlLiteral(report.description)},
-            ${escapeSqlLiteral(JSON.stringify(report))},
-            ${escapeSqlLiteral(now)},
-            ${escapeSqlLiteral(now)}
-          )
-        `);
+        await saveReport(db, report, true);
         return json({ report }, 201);
       }
 
       const reportIdMatch = pathname.match(/^\/api\/reports\/([a-zA-Z0-9_-]+)$/);
       if (reportIdMatch && req.method === "PUT") {
         const id = reportIdMatch[1];
-        const report = parseInput(schemas.updateReport, await requestJson(req));
-        const now = new Date().toISOString();
-        const updated: Report = { ...report, id, createdAt: report.createdAt ?? now, updatedAt: now };
-        await db.metadataExec(`
-          INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
-          VALUES (
-            ${escapeSqlLiteral(id)},
-            ${escapeSqlLiteral(updated.name)},
-            ${escapeSqlLiteral(updated.description ?? "")},
-            ${escapeSqlLiteral(JSON.stringify(updated))},
-            ${escapeSqlLiteral(updated.createdAt || now)},
-            ${escapeSqlLiteral(now)}
-          )
-        `);
+        const { replace: replaceBody, ...report } = parseInput(schemas.updateReport, await requestJson(req));
+        const replace = replaceBody === true || url.searchParams.get("replace") === "true";
+        const updated = await saveReport(db, { ...report, id, updatedAt: new Date().toISOString() }, replace);
         return json({ report: updated });
       }
 
       if (reportIdMatch && req.method === "DELETE") {
-        await db.metadataExec(`DELETE FROM _bi_reports WHERE id = ${escapeSqlLiteral(reportIdMatch[1])}`);
-        await db.metadataExec(`DELETE FROM _bi_bookmarks WHERE report_id = ${escapeSqlLiteral(reportIdMatch[1])}`);
+        await deleteReport(db, reportIdMatch[1]);
         return json({ ok: true });
       }
 
@@ -1014,7 +993,7 @@ export async function createFairBIServer(options?: {
           const body = parseInput(schemas.embedVisual, input);
           const verified = await security.verifyEmbedToken(body.embedToken);
           if (!verified) throw new HttpError(403, "Invalid or expired embed token.");
-          const report = await getReport(verified.embed.reportId);
+          const report = verified.report;
           const page = report.pages.find((item) => item.visuals.some((v) => v.id === body.visualId));
           const visual = page?.visuals.find((v) => v.id === body.visualId);
           if (!page || !visual) throw new HttpError(403, "Visual is outside this embed.");
@@ -1040,7 +1019,7 @@ export async function createFairBIServer(options?: {
           const body = parseInput(schemas.embedSlicer, input);
           const verified = await security.verifyEmbedToken(body.embedToken);
           if (!verified?.embed.allowFilters) throw new HttpError(403, "Slicer is unavailable for this embed.");
-          const report = await getReport(verified.embed.reportId);
+          const report = verified.report;
           const slicer = report.pages.flatMap((page) => page.slicers).find((item) => item.id === body.slicerId);
           if (!slicer) throw new HttpError(403, "Slicer is outside this embed.");
           return json({ values: await visualEngine.getSlicerValues(slicer.tableName, slicer.column, verified.role?.rules) });
@@ -1107,7 +1086,7 @@ export async function createFairBIServer(options?: {
       if (embedResolveMatch && req.method === "GET") {
         const verified = await security.verifyEmbedToken(embedResolveMatch[1]);
         if (!verified) return json({ error: "Invalid or expired embed link" }, 404);
-        const report = await getReport(verified.embed.reportId);
+        const report = verified.report;
         const visualTables = new Set(report.pages.flatMap((page) => page.visuals.map((v) => v.tableName)));
         const mRows = await db.metadataQuery<{
           id: string;

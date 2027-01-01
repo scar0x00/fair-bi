@@ -1,4 +1,5 @@
 import { FairBIDatabase, escapeSqlLiteral } from "./db/duckdb";
+import { saveReport } from "./db/reports";
 import { BunQueryEngine } from "./engine/bunQueryEngine";
 import type { Report } from "@shared/types";
 
@@ -708,17 +709,7 @@ export default async function query(ctx: QueryContext) {
     ],
   };
 
-  await db.metadataExec(`
-    INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
-    VALUES (
-      ${escapeSqlLiteral(report.id)},
-      ${escapeSqlLiteral(report.name)},
-      ${escapeSqlLiteral(report.description)},
-      ${escapeSqlLiteral(JSON.stringify(report))},
-      ${escapeSqlLiteral(now)},
-      ${escapeSqlLiteral(now)}
-    )
-  `);
+  await saveReport(db, report, true);
 
   // === ADDITIONAL FAKE DATASETS & REPORTS FOR MULTI-REPORT EXPLORATION ===
 
@@ -1224,17 +1215,7 @@ export default async function query(ctx: QueryContext) {
   };
 
   for (const r of [saasReport, opsReport]) {
-    await db.metadataExec(`
-      INSERT OR REPLACE INTO _bi_reports (id, name, description, definition_json, created_at, updated_at)
-      VALUES (
-        ${escapeSqlLiteral(r.id)},
-        ${escapeSqlLiteral(r.name)},
-        ${escapeSqlLiteral(r.description)},
-        ${escapeSqlLiteral(JSON.stringify(r))},
-        ${escapeSqlLiteral(now)},
-        ${escapeSqlLiteral(now)}
-      )
-    `);
+    await saveReport(db, r, true);
   }
 
   // Seed starter Bookmarks
