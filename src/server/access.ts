@@ -294,6 +294,13 @@ export class AccessControl {
     return true;
   }
 
+  publicOrigin(req: Request, url: URL, address: string): string {
+    const secure = this.secure(req, url, address);
+    if (this.config.publicOrigin && secure) return this.config.publicOrigin;
+    if (secure && url.protocol === "http:") return `https://${url.host}`;
+    return url.origin;
+  }
+
   isLoopbackRequest(req: Request, url: URL, address: string): boolean {
     return isLoopbackAddress(address) &&
       isLoopback(url.hostname) &&
