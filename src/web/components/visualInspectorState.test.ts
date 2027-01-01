@@ -88,6 +88,14 @@ describe("VisualInspector state transitions (issue #15)", () => {
     expect(table.legendField).toBeUndefined();
   });
 
+  test("preserves legendField when switching to combo, which renders legend splits", () => {
+    const column = makeVisual({ type: "column", xField: "month", legendField: "plan" });
+    const combo = applyVisualTypeChange(column, "combo");
+    expect(combo.type).toBe("combo");
+    expect(combo.xField).toBe("month");
+    expect(combo.legendField).toBe("plan");
+  });
+
   test("keeps xField and legendField undefined when changing dataset on kpi or gauge visuals", () => {
     const kpiVisual = makeVisual({ type: "kpi", xField: undefined, legendField: undefined });
     const kpiSwitched = applyDatasetChange(kpiVisual, "raw_support_tickets", sampleDatasets);

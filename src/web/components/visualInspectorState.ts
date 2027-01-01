@@ -11,6 +11,12 @@ const LEGEND_VISUAL_TYPES: ReadonlySet<VisualType> = new Set([
   "heatmap",
 ]);
 
+// Types whose chart builder consumes the `series` split produced by legendField.
+// The inspector only exposes the legend control for LEGEND_VISUAL_TYPES, but
+// `combo` is rendered with a legend split by echartsBuilder, so switching to it
+// must not silently discard an existing legendField.
+const LEGEND_PRESERVING_TYPES: ReadonlySet<VisualType> = new Set<VisualType>([...LEGEND_VISUAL_TYPES, "combo"]);
+
 export function isScalarVisualType(type: VisualType): boolean {
   return SCALAR_VISUAL_TYPES.has(type);
 }
@@ -24,7 +30,7 @@ export function applyVisualTypeChange(visual: VisualConfig, nextType: VisualType
   if (isScalarVisualType(nextType)) {
     next.xField = undefined;
     next.legendField = undefined;
-  } else if (!supportsLegendField(nextType)) {
+  } else if (!LEGEND_PRESERVING_TYPES.has(nextType)) {
     next.legendField = undefined;
   }
   return next;
