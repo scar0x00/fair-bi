@@ -362,18 +362,20 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
     const vSpec = parsed.visual;
     const validTable = datasets.find((dataset) => dataset.name === vSpec.tableName);
     if (!validTable) throw new Error("AI chose an unavailable dataset.");
+    const resolvedType = vSpec?.type || "column";
+    const isScalar = resolvedType === "kpi" || resolvedType === "gauge";
     const visual: VisualConfig = {
       id: `vis_ask_${crypto.randomUUID().slice(0, 6)}`,
       pageId: options?.pageId ?? "pg_overview",
       title: vSpec?.title || question.slice(0, 48),
       subtitle: vSpec?.subtitle || `Generated via ${AI_PROVIDER_PRESETS[cfg.provider].label} (${cfg.model})`,
-      type: vSpec?.type || "column",
+      type: resolvedType,
       tableName: validTable.name,
       x: 0,
       y: 99,
-      w: vSpec?.type === "kpi" ? 4 : 6,
-      h: vSpec?.type === "kpi" ? 2 : 4,
-      xField: vSpec?.xField,
+      w: resolvedType === "kpi" ? 4 : 6,
+      h: resolvedType === "kpi" ? 2 : 4,
+      xField: isScalar ? undefined : vSpec?.xField,
       yFields: [
         {
           field: vSpec?.yField || "revenue",
@@ -381,7 +383,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
           format: vSpec?.numberFormat || "number",
         },
       ],
-      legendField: vSpec?.legendField,
+      legendField: isScalar ? undefined : vSpec?.legendField,
       palette: "forest",
       kpiTint: "mint",
       showGrid: true,
@@ -531,6 +533,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
     const labelize = (s: string) => s.replace(/^msr_/, "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
     const title = xField ? `${labelize(yField)} by ${labelize(xField)}` : labelize(yField);
 
+    const isScalar = type === "kpi" || type === "gauge";
     const visual: VisualConfig = {
       id: `vis_ask_${crypto.randomUUID().slice(0, 6)}`,
       pageId: options?.pageId ?? "pg_overview",
@@ -542,9 +545,9 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
       y: 99,
       w: type === "kpi" ? 4 : 6,
       h: type === "kpi" ? 2 : 4,
-      xField: type === "kpi" || type === "gauge" ? undefined : xField,
+      xField: isScalar ? undefined : xField,
       yFields: [{ field: yField, agg, format: numberFormat }],
-      legendField,
+      legendField: isScalar ? undefined : legendField,
       palette: "forest",
       kpiTint: "mint",
       smooth: true,
