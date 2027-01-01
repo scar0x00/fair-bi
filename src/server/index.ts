@@ -177,6 +177,7 @@ export async function createFairBIServer(options?: {
         const body = parseInput(schemas.toolTest, await requestJson(req));
         const rpcReq = new Request(`${url.origin}/mcp`, {
           method: "POST",
+          signal: req.signal,
           headers: {
             "content-type": "application/json",
             accept: "application/json, text/event-stream",
@@ -895,7 +896,7 @@ export async function createFairBIServer(options?: {
       }
 
       if (pathname === "/api/alerts/evaluate" && req.method === "POST") {
-        const alerts = await automation.evaluateAllAlerts();
+        const alerts = await automation.evaluateAllAlerts({ signal: req.signal, reportLimits: true });
         return json({ alerts });
       }
 

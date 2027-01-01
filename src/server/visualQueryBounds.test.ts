@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { FairBIDatabase } from "./db/duckdb";
-import { VisualQueryEngine } from "./engine/visualQueryEngine";
+import { AskDataEngine } from "./engine/askDataEngine";
+import { DEFAULT_VISUAL_QUERY_LIMITS, VisualQueryEngine } from "./engine/visualQueryEngine";
+import { compileTsMeasure } from "./engine/measureExpression";
 import { HttpError } from "./httpError";
 import { createFairBIServer } from "./index";
 import type { Measure, RlsRule, VisualConfig } from "@shared/types";
@@ -148,6 +150,161 @@ describe("Visual query bounds & concurrency limits (issue #12)", () => {
     db?.close();
   });
 
+  test("counts exact UTF-8 JSON bytes for escaped strings and DuckDB's rich values", async () => {
+    const sql = `
+      SELECT 'é😀' || chr(34) || chr(92) || chr(10) || chr(0) AS text,
+        NULL AS missing, true AS flag, 1.5::DOUBLE AS number,
+        9007199254740993::BIGINT AS wide, DATE '2026-01-01' AS date,
+        [1, NULL] AS items, {'days': 2, 'multibyte': '雪'} AS details
+    `;
+    const expected = [{
+      text: 'é😀"\\\n\0', missing: null, flag: true, number: 1.5, wide: "9007199254740993",
+      date: "2026-01-01", items: [1, null], details: { days: 2, multibyte: "雪" },
+    }];
+    const maxBytes = Buffer.byteLength(JSON.stringify(expected));
+    const rows: unknown[] = [];
+    const size = await db.streamBounded(sql, { maxRows: 1, maxBytes }, (row) => rows.push(row));
+    expect(rows).toEqual(expected);
+    expect(size).toEqual({ rowCount: 1, bytes: maxBytes });
+    await expect(db.queryBounded(sql, { maxRows: 1, maxBytes: maxBytes - 1 })).rejects.toMatchObject({ status: 413 });
+  });
+
+  test("checks wide typed values before decoding them and leaves the connection usable", async () => {
+    const onRow = (_row: unknown) => { throw new Error("Should not decode a row that exceeds the budget"); };
+    await expect(db.streamBounded(
+      "SELECT [repeat('雪', 1024)] AS items",
+      { maxRows: 1, maxBytes: 128 },
+      onRow
+    )).rejects.toMatchObject({ status: 413 });
+    await expect(db.streamBounded("SELECT 1 AS value", { maxRows: 1, maxBytes: 128 }, () => {
+      throw new Error("consumer failed");
+    })).rejects.toThrow("consumer failed");
+    await expect(db.queryOne("SELECT 17 AS value")).resolves.toEqual({ value: 17 });
+
+    const options = { maxRows: 2, maxBytes: 128 };
+    await expect(db.readOnlySqlBounded("SELECT i FROM range(4) t(i) ORDER BY i DESC; -- comment", options))
+      .resolves.toEqual([{ i: "3" }, { i: "2" }]);
+    await expect(db.readOnlySqlBounded("SELECT repeat('é', 128) AS text", options))
+      .rejects.toMatchObject({ status: 413 });
+  });
+
+  test("bounds SQL tool results and releases the slot before Ask Data runs the final visual", async () => {
+    let providerCalls = 0;
+    const provider = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        providerCalls += 1;
+        const { messages } = await req.json() as { messages: { role: string; content: string }[] };
+        const question = messages[1]?.content;
+        const message = messages.some((entry) => entry.role === "tool")
+          ? { content: JSON.stringify({
+            answer: "Total revenue is 5500.",
+            visual: { title: "Revenue", type: "kpi", tableName: "wide_orders", yField: "revenue", agg: "sum" },
+          }) }
+          : { tool_calls: [{
+            id: "sql_1", type: "function", function: {
+              name: "run_sql",
+              arguments: JSON.stringify({
+                sql: question === "Show the notes" ? "SELECT wide_payload FROM wide_orders" : "SELECT SUM(revenue) FROM wide_orders",
+              }),
+            },
+          }] };
+        return Response.json({ choices: [{ message }] });
+      },
+    });
+    const origin = `http://127.0.0.1:${provider.port}`;
+    const env = {
+      FAIR_BI_AI_PROVIDER: "ollama",
+      FAIR_BI_AI_BASE_URL: origin,
+      FAIR_BI_OUTBOUND_PRIVATE_ORIGINS: origin,
+    };
+    const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
+    Object.assign(process.env, env);
+    try {
+      await db.metadataExec(
+        "INSERT INTO _bi_datasets (name, display_name, source_type, updated_at) VALUES ('wide_orders', 'Orders', 'seed', ?)",
+        [now]
+      );
+      const engine = new VisualQueryEngine(db, { maxConcurrent: 1, maxQueue: 0 });
+      const ask = new AskDataEngine(db, engine);
+      await expect(ask.ask("Show the notes")).rejects.toMatchObject({ status: 413 });
+      expect(providerCalls).toBe(1);
+      const success = await ask.ask("Show the revenue");
+      expect(success.mode).toBe("llm");
+      expect(success.data.rows).toEqual([{ y_0: 5500 }]);
+      expect(providerCalls).toBe(3);
+    } finally {
+      provider.stop(true);
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  test("cancels a running read without interrupting the next operation or leaking listeners", async () => {
+    const engine = new VisualQueryEngine(db, { maxConcurrent: 1 });
+    const controller = new AbortController();
+    const add = spyOn(controller.signal, "addEventListener");
+    const remove = spyOn(controller.signal, "removeEventListener");
+    let next: Promise<unknown> | undefined;
+    try {
+      const reading = engine.runWithLimit(() => db.streamBounded(
+        "SELECT i FROM range(4096) t(i)", { maxRows: 4096, maxBytes: 128 * 1024, signal: controller.signal },
+        () => {
+          next = db.queryOne("SELECT 9 AS value");
+          controller.abort();
+        }
+      ), controller.signal);
+      await expect(reading).rejects.toMatchObject({ status: 503 });
+      await expect(next!).resolves.toEqual({ value: 9 });
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(remove).toHaveBeenCalledWith("abort", add.mock.calls[0]![1]);
+      await expect(engine.runWithLimit(() => { throw new Error("sync failure"); })).rejects.toThrow("sync failure");
+      await expect(engine.runWithLimit(async () => "ready")).resolves.toBe("ready");
+    } finally {
+      add.mockRestore();
+      remove.mockRestore();
+    }
+  });
+
+  test("projects every aggregate reference and preserves count and grouping semantics", async () => {
+    const expression = 'count() > 0 ? count("amount") + countDistinct("amount") : -sum("other")';
+    expect([...compileTsMeasure(expression).columns]).toEqual(["amount", "other"]);
+    expect(() => compileTsMeasure('count(["amount"][0])')).toThrow("Invalid measure expression");
+    await db.exec(`
+      CREATE TABLE group_counts AS SELECT * FROM (VALUES (10, 2, 'EU'), (10, NULL, 'EU'), (20, 3, 'US'))
+        AS t(__cnt, amount, region)
+    `);
+    for (const [id, source] of [["group_count", "count()"], ["group_nonnull", 'count() > 0 ? count("amount") : 0']]) {
+      await db.metadataExec(
+        "INSERT INTO _bi_measures (id, name, table_name, kind, expression, created_at) VALUES (?, ?, 'group_counts', 'ts', ?, ?)",
+        [id, id, source, now]
+      );
+    }
+    const engine = new VisualQueryEngine(db, { maxTsInputRows: 2 });
+    const rules: RlsRule[] = [{ tableName: "group_counts", column: "region", operator: "eq", values: ["EU"] }];
+    const base = { tableName: "group_counts", xField: "__cnt", legendField: "__cnt" };
+    const grouped = await engine.runVisualQuery(makeVisual({
+      ...base, type: "bar", yFields: [{ field: "group_count", agg: "measure" }],
+    }), [], rules);
+    expect(grouped.rows).toEqual([{ x: 10, series: 10, y_0: 2 }]);
+    const gauge = await engine.runVisualQuery(makeVisual({
+      ...base, type: "gauge", yFields: [{ field: "group_count", agg: "measure" }, { field: "group_nonnull", agg: "measure" }],
+    }), [], rules);
+    expect(gauge.rows).toEqual([{ y_0: 2, y_1: 1 }]);
+  });
+
+  test("quotes stored column names when projecting a filtered table visual", async () => {
+    await db.exec(`CREATE TABLE quoted_columns AS SELECT 1 AS id, 'label' AS "Quoted ""Name"""`);
+    const engine = new VisualQueryEngine(db);
+    const result = await engine.runVisualQuery(makeVisual({ tableName: "quoted_columns", type: "table" }), [], [
+      { tableName: "quoted_columns", column: "id", operator: "eq", values: [1] },
+    ]);
+    expect(result.rows).toEqual([{ id: 1, 'Quoted "Name"': "label" }]);
+  });
+
   test("concurrency cap rejects queue overflow with 503 + Retry-After and releases slots after errors", async () => {
     const engine = new VisualQueryEngine(db, {
       maxConcurrent: 1,
@@ -246,6 +403,14 @@ describe("Visual query bounds & concurrency limits (issue #12)", () => {
     await expect(first).resolves.toBe("first");
 
     // Engine remains healthy after cancellations and timeouts
+    await expect(engine.runWithLimit(async () => "healthy")).resolves.toBe("healthy");
+
+    const granted = new AbortController();
+    const pending = engine.runWithLimit(() => {
+      throw new Error("Cancelled before the callback started");
+    }, granted.signal);
+    granted.abort();
+    await expect(pending).rejects.toMatchObject({ status: 503 });
     await expect(engine.runWithLimit(async () => "healthy")).resolves.toBe("healthy");
   });
 
@@ -368,7 +533,7 @@ describe("Visual query bounds & concurrency limits (issue #12)", () => {
       maxOutputBytes: 64 * 1024,
     });
 
-    // 1. Referenced wide column rejected by SQL preflight with 413
+      // 1. Referenced wide column rejected by the native size check with 413
     let err1: unknown;
     try {
       await engine.runVisualQuery(
@@ -685,11 +850,13 @@ describe("Visual query bounds & concurrency limits (issue #12)", () => {
       const mcpJson = await mcpHuge.json();
       expect(mcpJson.result.isError).toBe(true);
       expect(mcpJson.result.content[0].text).toContain("exceeds");
+      expect(mcpJson.result.structuredContent).toEqual({ status: 413 });
 
-      // Simulate saturated limiter returning 503 + Retry-After across REST, Ask Data, slicers, and MCP
-      const busyErr = new HttpError(503, "Visual query queue is full. Please retry shortly.", { "Retry-After": "1" });
-      const busySpy = spyOn(app.visualEngine, "runVisualQuery").mockRejectedValue(busyErr);
-      const busySlicerSpy = spyOn(app.visualEngine, "getSlicerValues").mockRejectedValue(busyErr);
+      const { maxConcurrent, maxQueue } = DEFAULT_VISUAL_QUERY_LIMITS;
+      const gate = Promise.withResolvers<void>();
+      const pending = Promise.allSettled(Array.from({ length: maxConcurrent + maxQueue }, () =>
+        app.visualEngine.runWithLimit(() => gate.promise)
+      ));
       try {
         const restBusy = await post("/api/visuals/query", { visual: hugeVisual, filters: [] });
         expect(restBusy.status).toBe(503);
@@ -702,6 +869,27 @@ describe("Visual query bounds & concurrency limits (issue #12)", () => {
         const askBusy = await post("/api/ai/ask", { question: "Show revenue by region" });
         expect(askBusy.status).toBe(503);
         expect(askBusy.headers.get("Retry-After")).toBe("1");
+
+        const embedMetadata = await fetch(base + "/api/embed/" + embed.token);
+        expect(embedMetadata.status).toBe(200);
+        const embedBusy = await fetch(base + "/api/visuals/query", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ visualId: hugeVisual.id, embedToken: embed.token }),
+        });
+        expect(embedBusy.status).toBe(503);
+        expect(embedBusy.headers.get("Retry-After")).toBe("1");
+        const embedSlicerBusy = await fetch(base + "/api/slicers/values", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ slicerId: "slc_huge", embedToken: embed.token }),
+        });
+        expect(embedSlicerBusy.status).toBe(503);
+        expect(embedSlicerBusy.headers.get("Retry-After")).toBe("1");
+
+        const alertBusy = await post("/api/alerts/evaluate", {});
+        expect(alertBusy.status).toBe(503);
+        expect(alertBusy.headers.get("Retry-After")).toBe("1");
 
         const mcpAskBusy = await fetch(base + "/mcp", {
           method: "POST",
@@ -720,6 +908,7 @@ describe("Visual query bounds & concurrency limits (issue #12)", () => {
         const mcpAskJson = await mcpAskBusy.json();
         expect(mcpAskJson.result.isError).toBe(true);
         expect(mcpAskJson.result.content[0].text).toContain("queue is full");
+        expect(mcpAskJson.result.structuredContent).toEqual({ status: 503, retryAfter: 1 });
 
         const mcpVisBusy = await fetch(base + "/mcp", {
           method: "POST",
@@ -741,9 +930,10 @@ describe("Visual query bounds & concurrency limits (issue #12)", () => {
         const mcpVisJson = await mcpVisBusy.json();
         expect(mcpVisJson.result.isError).toBe(true);
         expect(mcpVisJson.result.content[0].text).toContain("queue is full");
+        expect(mcpVisJson.result.structuredContent).toEqual({ status: 503, retryAfter: 1 });
       } finally {
-        busySpy.mockRestore();
-        busySlicerSpy.mockRestore();
+        gate.resolve();
+        await pending;
       }
     } finally {
       app.stop();

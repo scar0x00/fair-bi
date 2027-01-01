@@ -60,9 +60,10 @@ function column(name: string) {
   return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name) ? quoteIdent(name) : invalid();
 }
 
-function compileTs(source: string) {
+export function compileTsMeasure(source: string) {
   type Eval = (rows: MeasureRows, rowCount?: number) => Value;
-  return visit<Eval>(parse(source), {
+  const columns = new Set<string>();
+  const evaluate = visit<Eval>(parse(source), {
     literal: (value) => () => value,
     identifier: invalid,
     unary: (op, value) => (rows, rowCount) => op === "-" ? -Number(value(rows, rowCount)) : Number(value(rows, rowCount)),
@@ -92,6 +93,7 @@ function compileTs(source: string) {
       if (args.length !== 1 || arg?.type !== "Literal" || typeof arg.value !== "string") return invalid();
       const field = arg.value;
       column(field);
+      columns.add(field);
       return (rows) => {
         const values = rows.map((row) => Object.hasOwn(row, field) ? row[field] : null).filter((value) => value != null);
         if (name === "count") return values.length;
@@ -105,31 +107,13 @@ function compileTs(source: string) {
       };
     },
   });
-}
-
-/**
- * Returns the deduplicated list of column names referenced by a TypeScript
- * measure expression so callers can project only required columns.
- */
-export function getTsMeasureColumns(source: string): string[] {
-  const cols = new Set<string>();
-  visit<void>(parse(source), {
-    literal: () => {},
-    identifier: invalid,
-    unary: () => {},
-    binary: () => {},
-    condition: () => {},
-    call(name, args) {
-      if (!aggregates.has(name)) return invalid();
-      if (name === "count" && args.length === 0) return;
-      const arg = args[0] as jsep.Literal | undefined;
-      if (args.length !== 1 || arg?.type !== "Literal" || typeof arg.value !== "string") return invalid();
-      const field = arg.value;
-      column(field);
-      cols.add(field);
+  return {
+    columns,
+    evaluate(rows: MeasureRows, rowCount?: number): number {
+      const value = Number(evaluate(rows, rowCount));
+      return Number.isFinite(value) ? Math.round(value * 10_000) / 10_000 : 0;
     },
-  });
-  return [...cols];
+  };
 }
 
 export function compileDuckDbMeasure(source: string): string {
@@ -160,11 +144,10 @@ export function compileDuckDbMeasure(source: string): string {
 }
 
 export function validateMeasure(kind: Measure["kind"], expression: string) {
-  if (kind === "ts") compileTs(expression);
+  if (kind === "ts") compileTsMeasure(expression);
   else compileDuckDbMeasure(expression);
 }
 
 export function evalTsMeasure(source: string, rows: MeasureRows, rowCount?: number): number {
-  const value = Number(compileTs(source)(rows, rowCount));
-  return Number.isFinite(value) ? Math.round(value * 10_000) / 10_000 : 0;
+  return compileTsMeasure(source).evaluate(rows, rowCount);
 }

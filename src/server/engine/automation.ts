@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { FairBIDatabase, escapeSqlLiteral, sanitizeIdentifier, type MetadataTransaction } from "../db/duckdb";
+import { FairBIDatabase, checkQueryAbort, escapeSqlLiteral, sanitizeIdentifier, type MetadataTransaction } from "../db/duckdb";
 import { HttpError } from "../httpError";
 import { BunQueryEngine } from "./bunQueryEngine";
 import { outboundUrl, redactOutboundUrl, safeFetch } from "./safeFetch";
 import { SecretStorage } from "./secretStorage";
-import { VisualQueryEngine } from "./visualQueryEngine";
+import { DEFAULT_VISUAL_QUERY_LIMITS, VisualQueryEngine } from "./visualQueryEngine";
 import type { AlertOperator, DataAlert, QuerySchedule } from "@shared/types";
 
 type AlertRow = {
@@ -25,6 +25,11 @@ type AlertRow = {
   revision: string | number | null;
   instance_id: string;
 };
+
+interface AlertEvaluationOptions {
+  signal?: AbortSignal;
+  reportLimits?: boolean;
+}
 
 type ActiveEvaluation = {
   controller: AbortController;
@@ -392,7 +397,7 @@ export class AutomationEngine {
     return this.formatAlert(fresh, this.readWebhookUrl(fresh));
   }
 
-  private async evaluateAlertRow(row: AlertRow): Promise<DataAlert | null> {
+  private async evaluateAlertRow(row: AlertRow, options?: AlertEvaluationOptions): Promise<DataAlert | null> {
     if (this.stopped) return null;
     const alertId = row.id;
     const expectedRevision = BigInt(row.revision ?? 1);
@@ -407,12 +412,13 @@ export class AutomationEngine {
 
     const startGen = control.generation;
     const controller = new AbortController();
+    const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const evalEntry: ActiveEvaluation = { controller, expectedRevision };
     control.activeEvaluations.add(evalEntry);
 
     const isCancelled = () =>
       this.stopped ||
-      controller.signal.aborted ||
+      signal.aborted ||
       control.deleting > 0 ||
       control.generation !== startGen;
 
@@ -446,7 +452,7 @@ export class AutomationEngine {
         },
         [],
         undefined,
-        { signal: controller.signal }
+        { signal }
       );
 
       if (isCancelled()) {
@@ -530,7 +536,7 @@ export class AutomationEngine {
             {
               method: "POST",
               headers: { "content-type": "application/json" },
-              signal: controller.signal,
+              signal,
               body: JSON.stringify({
                 source: "fair-bi",
                 alert: gate.row.name,
@@ -558,9 +564,15 @@ export class AutomationEngine {
       }
 
       return this.formatAlert(gate.row, gate.dispatchUrl ?? this.readWebhookUrl(gate.row));
-    } catch {
+    } catch (err) {
       if (isCancelled()) {
         return await this.resolveCurrentAlert(alertId, instanceId);
+      }
+      if (err instanceof HttpError && (err.status === 413 || err.status === 429 || err.status === 503)) {
+        if (options?.reportLimits) throw err;
+        if (err.status === 429 || err.status === 503) {
+          return await this.resolveCurrentAlert(alertId, instanceId);
+        }
       }
       const updated = await this.db.metadataTransaction(async (tx) => {
         if (isCancelled()) return null;
@@ -595,18 +607,22 @@ export class AutomationEngine {
     return evaluated;
   }
 
-  async evaluateAllAlerts(): Promise<DataAlert[]> {
+  async evaluateAllAlerts(options?: AlertEvaluationOptions): Promise<DataAlert[]> {
+    checkQueryAbort(options?.signal);
     if (this.stopped) return [];
     const rows = await this.db.metadataQuery<AlertRow>(`SELECT * FROM _bi_alerts ORDER BY created_at ASC`);
-    const settled = await Promise.all(
-      rows.map(async (row) => {
-        if (!row.enabled) {
-          return this.formatAlert(row, this.readWebhookUrl(row));
-        }
-        return this.evaluateAlertRow(row);
-      })
-    );
-    return settled.filter((alert): alert is DataAlert => alert !== null);
+    const evaluated: DataAlert[] = [];
+    const batchSize = DEFAULT_VISUAL_QUERY_LIMITS.maxConcurrent;
+    for (let offset = 0; offset < rows.length; offset += batchSize) {
+      checkQueryAbort(options?.signal);
+      const batch = rows.slice(offset, offset + batchSize);
+      const results = await Promise.all(batch.map((row) => row.enabled
+        ? this.evaluateAlertRow(row, options)
+        : this.formatAlert(row, this.readWebhookUrl(row))));
+      evaluated.push(...results.filter((alert) => alert !== null));
+    }
+    checkQueryAbort(options?.signal);
+    return evaluated;
   }
 
   async tick(): Promise<void> {

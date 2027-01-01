@@ -1,5 +1,5 @@
-import { FairBIDatabase, MAX_DATA_ROWS, escapeSqlLiteral, quoteIdent } from "../db/duckdb";
-import { compileDuckDbMeasure, evalTsMeasure, getTsMeasureColumns } from "./measureExpression";
+import { FairBIDatabase, MAX_DATA_ROWS, checkQueryAbort, escapeSqlLiteral, jsonBytes, quoteDuckDbIdentifier, quoteIdent } from "../db/duckdb";
+import { compileDuckDbMeasure, compileTsMeasure } from "./measureExpression";
 import {
   buildPolicyGraph,
   canonicalTableName,
@@ -46,11 +46,7 @@ export const DEFAULT_VISUAL_QUERY_LIMITS: VisualQueryLimits = {
 };
 
 const MAX_SLICER_VALUES = 80;
-const FIXED_SCALAR_TYPE_RE =
-  /^(?:BOOL|BOOLEAN|TINYINT|SMALLINT|INTEGER|INT|INT1|INT2|INT4|INT8|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|DOUBLE|FLOAT|REAL|FLOAT4|FLOAT8|DECIMAL|NUMERIC|DATE|TIME|TIMESTAMP|UUID|ENUM)/i;
-const BINARY_TYPE_RE = /^(?:BLOB|BYTEA|VARBINARY|BINARY|BIT)/i;
-const TEXT_TYPE_RE = /^(?:VARCHAR|TEXT|STRING|CHAR)/i;
-const SAFE_MAX_SUM = "9007199254740991::HUGEINT";
+const OUTPUT_LIMIT_MESSAGE = "Visual query result exceeds the output size limit.";
 
 interface QueueWaiter {
   resolve: () => void;
@@ -147,35 +143,18 @@ class VisualQueryLimiter {
   async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     await this.acquire(signal);
     try {
-      return await fn();
+      checkQueryAbort(signal);
+      const value = await fn();
+      checkQueryAbort(signal);
+      return value;
     } finally {
       this.release();
     }
   }
 }
 
-function columnByteExpr(colSql: string, colType?: string): string {
-  const t = (colType ?? "").trim();
-  if (FIXED_SCALAR_TYPE_RE.test(t)) return "48::BIGINT";
-  if (BINARY_TYPE_RE.test(t)) return `COALESCE(octet_length(${colSql})::BIGINT, 4::BIGINT)`;
-  if (TEXT_TYPE_RE.test(t)) return `COALESCE(strlen(${colSql})::BIGINT, 4::BIGINT)`;
-  return `COALESCE(strlen(CAST(${colSql} AS VARCHAR))::BIGINT, 4::BIGINT)`;
-}
-
-function buildRowByteExpr(columns: { name: string; type?: string }[], includeObjectKeys = true): string {
-  if (columns.length === 0) return "2::BIGINT";
-  const parts = columns.map((col) => {
-    const valExpr = columnByteExpr(quoteIdent(col.name), col.type);
-    if (!includeObjectKeys) return valExpr;
-    const keyOverhead = Buffer.byteLength(JSON.stringify(col.name)) + 2; // ":" and ","
-    return `(${valExpr} + ${keyOverhead}::BIGINT)`;
-  });
-  return `(${parts.join(" + ")} + ${includeObjectKeys ? 3 : 1}::BIGINT)`; // "{}" + "," or value + ","
-}
-
 function assertJsonByteBudget(value: unknown, maxBytes: number, message: string): void {
-  const bytes = Buffer.byteLength(JSON.stringify(value));
-  if (bytes > maxBytes) {
+  if (jsonBytes(value, maxBytes) > maxBytes) {
     throw new HttpError(413, message);
   }
 }
@@ -363,43 +342,10 @@ export class VisualQueryEngine {
     };
   }
 
-  /**
-   * Computes row count and estimated UTF-8 payload bytes inside DuckDB before
-   * streaming rows into Bun, rejecting oversized payloads before host allocation.
-   */
-  private async preflightBudget(
-    subquerySql: string,
-    columns: { name: string; type?: string }[],
-    maxRows: number,
-    maxBytes: number,
-    rowLimitMessage: string,
-    byteLimitMessage: string,
-    options?: { includeObjectKeys?: boolean; signal?: AbortSignal }
-  ): Promise<void> {
-    if (columns.length === 0) return;
-    const rowBytesSql = buildRowByteExpr(columns, options?.includeObjectKeys ?? true);
-    const checkSql = `SELECT COUNT(*)::BIGINT AS cnt, LEAST(COALESCE(SUM(${rowBytesSql}), 0), ${SAFE_MAX_SUM})::BIGINT AS est_bytes FROM (${subquerySql}) AS "_fair_bi_budget"`;
-    const rows = await this.db.queryBounded<{ cnt: number; est_bytes: number }>(checkSql, {
-      maxRows: 1,
-      maxBytes: 4096,
-      signal: options?.signal,
-    });
-    const stats = rows[0];
-    if (!stats) return;
-    if (Number(stats.cnt) > maxRows) {
-      throw new HttpError(413, rowLimitMessage);
-    }
-    if (Number(stats.est_bytes) > maxBytes) {
-      throw new HttpError(413, byteLimitMessage);
-    }
-  }
-
-  private assertColumn(targetCols: Map<string, string>, column: string, rlsRules?: RlsRule[]): string {
-    const colType = targetCols.get(column);
-    if (colType === undefined) {
+  private assertColumn(targetCols: Map<string, string>, column: string, rlsRules?: RlsRule[]): void {
+    if (!targetCols.has(column)) {
       throw new HttpError(rlsRules ? 403 : 400, "Invalid visual column.");
     }
-    return colType;
   }
 
   async runVisualQuery(
@@ -410,7 +356,9 @@ export class VisualQueryEngine {
   ): Promise<VisualQueryResponse> {
     return this.limiter.run(async () => {
       try {
-        return await this.executeVisualQuery(visual, filters, rlsRules, options);
+        const result = await this.executeVisualQuery(visual, filters, rlsRules, options);
+        assertJsonByteBudget(result, this.limits.maxOutputBytes, OUTPUT_LIMIT_MESSAGE);
+        return result;
       } catch (err) {
         if (err instanceof HttpError) throw err;
         throw new HttpError(400, "Visual query could not be executed.");
@@ -440,7 +388,6 @@ export class VisualQueryEngine {
     );
 
     const qTable = quoteIdent(visual.tableName);
-    const outputByteLimitMsg = "Visual query result exceeds the output size limit.";
     const inputRowLimitMsg = "Visual query exceeds the host row budget for a TypeScript measure.";
     const inputByteLimitMsg = "Visual query exceeds the host memory budget for a TypeScript measure.";
 
@@ -450,33 +397,23 @@ export class VisualQueryEngine {
       if (visual.xField) {
         this.assertColumn(targetCols, visual.xField, rlsRules);
       }
-      const projectedCols = [...targetCols.entries()].map(([name, type]) => ({ name, type }));
-      const selectList = projectedCols.map((c) => quoteIdent(c.name)).join(", ");
+      const columns = [...targetCols.keys()];
+      const selectList = columns.map(quoteDuckDbIdentifier).join(", ");
       const orderSql = visual.xField
         ? `ORDER BY ${quoteIdent(visual.xField)} ${visual.sortBy === "x_desc" ? "DESC" : "ASC"}`
         : "";
       const tableSql = `SELECT ${selectList} FROM ${qTable} ${whereSql} ${orderSql} LIMIT ${tableLimit}`;
-      await this.preflightBudget(
-        tableSql,
-        projectedCols,
-        tableLimit,
-        this.limits.maxOutputBytes,
-        "Visual query result exceeds the row limit.",
-        outputByteLimitMsg,
-        { signal }
-      );
       const rows = await this.db.queryBounded(tableSql, {
         maxRows: tableLimit,
         maxBytes: this.limits.maxOutputBytes,
         rowLimitMessage: "Visual query result exceeds the row limit.",
-        byteLimitMessage: outputByteLimitMsg,
+        byteLimitMessage: OUTPUT_LIMIT_MESSAGE,
         signal,
       });
       const countRows = await this.db.queryBounded<{ cnt: number }>(
         `SELECT COUNT(*)::BIGINT AS cnt FROM ${qTable} ${whereSql}`,
         { maxRows: 1, maxBytes: 4096, signal }
       );
-      const columns = projectedCols.map((c) => c.name);
       return {
         visualId: visual.id,
         rows,
@@ -489,7 +426,7 @@ export class VisualQueryEngine {
 
     // Scatter plot returns unaggregated points with explicit column projection
     if (visual.type === "scatter" && visual.xField && visual.yFields.length >= 1) {
-      const xType = this.assertColumn(targetCols, visual.xField, rlsRules);
+      this.assertColumn(targetCols, visual.xField, rlsRules);
       this.assertColumn(targetCols, visual.yFields[0].field, rlsRules);
       const xCol = quoteIdent(visual.xField);
       const yCol = quoteIdent(visual.yFields[0].field);
@@ -497,36 +434,21 @@ export class VisualQueryEngine {
         `${xCol} AS "x"`,
         `TRY_CAST(${yCol} AS DOUBLE) AS "y"`,
       ];
-      const budgetCols: { name: string; type?: string }[] = [
-        { name: "x", type: xType },
-        { name: "y", type: "DOUBLE" },
-      ];
       if (visual.sizeField) {
         this.assertColumn(targetCols, visual.sizeField, rlsRules);
         selectParts.push(`TRY_CAST(${quoteIdent(visual.sizeField)} AS DOUBLE) AS "size"`);
-        budgetCols.push({ name: "size", type: "DOUBLE" });
       }
       if (visual.legendField) {
         this.assertColumn(targetCols, visual.legendField, rlsRules);
         selectParts.push(`CAST(${quoteIdent(visual.legendField)} AS VARCHAR) AS "series"`);
-        budgetCols.push({ name: "series", type: "VARCHAR" });
       }
       const pointLimit = limit ?? 300;
       const scatterSql = `SELECT ${selectParts.join(", ")} FROM ${qTable} ${whereSql} LIMIT ${pointLimit}`;
-      await this.preflightBudget(
-        scatterSql,
-        budgetCols,
-        pointLimit,
-        this.limits.maxOutputBytes,
-        "Visual query result exceeds the row limit.",
-        outputByteLimitMsg,
-        { signal }
-      );
       const rows = await this.db.queryBounded(scatterSql, {
         maxRows: pointLimit,
         maxBytes: this.limits.maxOutputBytes,
         rowLimitMessage: "Visual query result exceeds the row limit.",
-        byteLimitMessage: outputByteLimitMsg,
+        byteLimitMessage: OUTPUT_LIMIT_MESSAGE,
         signal,
       });
       return {
@@ -555,27 +477,30 @@ export class VisualQueryEngine {
       if (visual.yFields.some((field) => field.agg === "measure" && measures.get(field.field)?.kind === "duckdb")) {
         throw new HttpError(400, "Use one measure language per visual.");
       }
-      const groupKeys = isScalarVisual ? [] : ([visual.xField, visual.legendField].filter(Boolean) as string[]);
+      const groupKeys = isScalarVisual ? [] : [visual.xField, visual.legendField].filter((key) => key !== undefined);
       const requiredCols = new Set<string>();
       const metricCols = new Set<string>();
       for (const gk of groupKeys) {
         this.assertColumn(targetCols, gk, rlsRules);
         requiredCols.add(gk);
       }
-      for (const yf of visual.yFields) {
+      const evaluators = visual.yFields.map((yf) => {
         if (yf.agg === "measure") {
-          const m = measures.get(yf.field)!;
-          for (const col of getTsMeasureColumns(m.expression)) {
+          const measure = compileTsMeasure(measures.get(yf.field)!.expression);
+          for (const col of measure.columns) {
             this.assertColumn(targetCols, col, rlsRules);
             requiredCols.add(col);
             metricCols.add(col);
           }
-        } else if (yf.field !== "*") {
+          return measure.evaluate;
+        }
+        if (yf.field !== "*") {
           this.assertColumn(targetCols, yf.field, rlsRules);
           requiredCols.add(yf.field);
           metricCols.add(yf.field);
         }
-      }
+        return undefined;
+      });
 
       const outRows: Record<string, unknown>[] = [];
 
@@ -589,31 +514,14 @@ export class VisualQueryEngine {
           );
           const cnt = Number(countRows[0]?.cnt ?? 0);
           const rec: Record<string, unknown> = {};
-          visual.yFields.forEach((yf, idx) => {
-            const alias = `y_${idx}`;
-            if (yf.agg === "measure") {
-              const m = measures.get(yf.field);
-              rec[alias] = m ? evalTsMeasure(m.expression, [], cnt) : 0;
-            } else {
-              rec[alias] = cnt;
-            }
+          evaluators.forEach((evaluate, idx) => {
+            rec[`y_${idx}`] = evaluate ? evaluate([], cnt) : cnt;
           });
           outRows.push(rec);
         } else {
-          const groupSelects = groupKeys.map((gk) => quoteIdent(gk));
-          const groupCols = groupKeys.map((gk) => quoteIdent(gk));
-          const groupBudgetCols = groupKeys.map((gk) => ({ name: gk, type: targetCols.get(gk) }));
-          groupBudgetCols.push({ name: "__cnt", type: "BIGINT" });
+          const groupCols = groupKeys.map(quoteIdent);
+          const groupSelects = groupCols.map((col, index) => `${col} AS "group_${index}"`);
           const countSql = `SELECT ${groupSelects.join(", ")}, COUNT(*)::BIGINT AS "__cnt" FROM ${qTable} ${whereSql} GROUP BY ${groupCols.join(", ")} LIMIT ${this.limits.maxTsGroups + 1}`;
-          await this.preflightBudget(
-            countSql,
-            groupBudgetCols,
-            this.limits.maxTsGroups,
-            this.limits.maxTsInputBytes,
-            "Visual query exceeds the group limit for a TypeScript measure.",
-            inputByteLimitMsg,
-            { signal }
-          );
           const groupedRows = await this.db.queryBounded<Record<string, unknown>>(countSql, {
             maxRows: this.limits.maxTsGroups,
             maxBytes: this.limits.maxTsInputBytes,
@@ -624,38 +532,21 @@ export class VisualQueryEngine {
           for (const g of groupedRows) {
             const cnt = Number(g.__cnt ?? 0);
             const rec: Record<string, unknown> = {};
-            if (visual.xField) rec.x = g[visual.xField];
-            if (visual.legendField) rec.series = g[visual.legendField];
-            visual.yFields.forEach((yf, idx) => {
-              const alias = `y_${idx}`;
-              if (yf.agg === "measure") {
-                const m = measures.get(yf.field);
-                rec[alias] = m ? evalTsMeasure(m.expression, [], cnt) : 0;
-              } else {
-                rec[alias] = cnt;
-              }
+            if (visual.xField) rec.x = g.group_0;
+            if (visual.legendField) rec.series = g[visual.xField ? "group_1" : "group_0"];
+            evaluators.forEach((evaluate, idx) => {
+              rec[`y_${idx}`] = evaluate ? evaluate([], cnt) : cnt;
             });
             outRows.push(rec);
           }
         }
       } else {
         // Project only the columns required by the measure and group keys.
-        const projectedCols = [...requiredCols].map((name) => ({ name, type: targetCols.get(name) }));
-        const selectSql = projectedCols.map((c) => quoteIdent(c.name)).join(", ");
-        const tsSql = `SELECT ${selectSql} FROM ${qTable} ${whereSql}`;
-
-        await this.preflightBudget(
-          tsSql,
-          projectedCols,
-          this.limits.maxTsInputRows,
-          this.limits.maxTsInputBytes,
-          inputRowLimitMsg,
-          inputByteLimitMsg,
-          { signal }
-        );
+        const selectSql = [...requiredCols].map(quoteIdent).join(", ");
+        const tsSql = `SELECT ${selectSql} FROM ${qTable} ${whereSql} LIMIT ${this.limits.maxTsInputRows + 1}`;
 
         const buckets = new Map<string, { meta: Record<string, unknown>; items: Record<string, unknown>[] }>();
-        let streamedRows = 0;
+        if (groupKeys.length === 0) buckets.set("__all__", { meta: {}, items: [] });
 
         await this.db.streamBounded<Record<string, unknown>>(
           tsSql,
@@ -667,23 +558,12 @@ export class VisualQueryEngine {
             signal,
           },
           (r) => {
-            streamedRows += 1;
             if (groupKeys.length === 0) {
-              let b = buckets.get("__all__");
-              if (!b) {
-                b = { meta: {}, items: [] };
-                buckets.set("__all__", b);
-              }
-              b.items.push(r);
+              buckets.get("__all__")!.items.push(r);
               return;
             }
-            const meta: Record<string, unknown> = {};
-            const sig = groupKeys
-              .map((k) => {
-                meta[k] = r[k];
-                return String(r[k] ?? "");
-              })
-              .join("\u0001");
+            const values = groupKeys.map((key) => r[key]);
+            const sig = JSON.stringify(values);
             const b = buckets.get(sig);
             if (b) {
               b.items.push(r);
@@ -691,14 +571,12 @@ export class VisualQueryEngine {
               if (buckets.size >= this.limits.maxTsGroups) {
                 throw new HttpError(413, "Visual query exceeds the group limit for a TypeScript measure.");
               }
+              const meta: Record<string, unknown> = Object.create(null);
+              groupKeys.forEach((key, index) => { meta[key] = values[index]; });
               buckets.set(sig, { meta, items: [r] });
             }
           }
         );
-
-        if (groupKeys.length === 0 && streamedRows === 0) {
-          buckets.set("__all__", { meta: {}, items: [] });
-        }
 
         for (const { meta, items } of buckets.values()) {
           const rec: Record<string, unknown> = {};
@@ -710,9 +588,11 @@ export class VisualQueryEngine {
           }
           visual.yFields.forEach((yf, idx) => {
             const alias = `y_${idx}`;
-            if (yf.agg === "measure") {
-              const m = measures.get(yf.field);
-              rec[alias] = m ? evalTsMeasure(m.expression, items) : 0;
+            const evaluate = evaluators[idx];
+            if (evaluate) {
+              rec[alias] = evaluate(items);
+            } else if (yf.field === "*") {
+              rec[alias] = items.length;
             } else {
               const values = items.map((r) => r[yf.field]).filter((v) => v != null);
               const nums = values.map(Number).filter((n) => Number.isFinite(n));
@@ -721,7 +601,7 @@ export class VisualQueryEngine {
               else if (yf.agg === "min") rec[alias] = nums.length ? nums.reduce((a, b) => Math.min(a, b)) : 0;
               else if (yf.agg === "max") rec[alias] = nums.length ? nums.reduce((a, b) => Math.max(a, b)) : 0;
               else if (yf.agg === "count_distinct") rec[alias] = new Set(values).size;
-              else rec[alias] = yf.field === "*" ? items.length : values.length;
+              else rec[alias] = values.length;
             }
           });
           outRows.push(rec);
@@ -741,7 +621,6 @@ export class VisualQueryEngine {
       }
 
       const finalRows = outRows.slice(0, visual.limit ?? 100);
-      assertJsonByteBudget(finalRows, this.limits.maxOutputBytes, outputByteLimitMsg);
 
       return {
         visualId: visual.id,
@@ -756,14 +635,12 @@ export class VisualQueryEngine {
     // Standard high-speed DuckDB aggregation query
     const groupCols: string[] = [];
     const selectParts: string[] = [];
-    const budgetCols: { name: string; type?: string }[] = [];
 
     if (!isScalarVisual && visual.xField) {
-      const xType = this.assertColumn(targetCols, visual.xField, rlsRules);
+      this.assertColumn(targetCols, visual.xField, rlsRules);
       const qx = quoteIdent(visual.xField);
       selectParts.push(`${qx} AS "x"`);
       groupCols.push(qx);
-      budgetCols.push({ name: "x", type: xType });
     }
 
     if (!isScalarVisual && visual.legendField) {
@@ -771,7 +648,6 @@ export class VisualQueryEngine {
       const ql = quoteIdent(visual.legendField);
       selectParts.push(`CAST(${ql} AS VARCHAR) AS "series"`);
       groupCols.push(ql);
-      budgetCols.push({ name: "series", type: "VARCHAR" });
     }
 
     const effectiveYFields = visual.yFields.length > 0 ? visual.yFields : [{ field: "*", agg: "count" as AggregationType }];
@@ -784,7 +660,6 @@ export class VisualQueryEngine {
         }
         selectParts.push(`COALESCE(${aggSql(yf.agg, yf.field, measures)}, 0)::DOUBLE AS "y_${idx}"`);
       }
-      budgetCols.push({ name: `y_${idx}`, type: "DOUBLE" });
     });
 
     const groupSql = groupCols.length > 0 ? `GROUP BY ${groupCols.join(", ")}` : "";
@@ -814,20 +689,11 @@ export class VisualQueryEngine {
     const limitSql = groupCols.length > 0 ? `LIMIT ${maxAggRows}` : "";
 
     const sql = `SELECT ${selectParts.join(", ")} FROM ${qTable} ${whereSql} ${groupSql} ${orderSql} ${limitSql}`;
-    await this.preflightBudget(
-      sql,
-      budgetCols,
-      maxAggRows,
-      this.limits.maxOutputBytes,
-      "Visual query result exceeds the row limit.",
-      outputByteLimitMsg,
-      { signal }
-    );
     const rows = await this.db.queryBounded(sql, {
       maxRows: maxAggRows,
       maxBytes: this.limits.maxOutputBytes,
       rowLimitMessage: "Visual query result exceeds the row limit.",
-      byteLimitMessage: outputByteLimitMsg,
+      byteLimitMessage: OUTPUT_LIMIT_MESSAGE,
       signal,
     });
 
@@ -870,26 +736,16 @@ export class VisualQueryEngine {
     const qCol = quoteIdent(column);
     const { relationships } = await this.loadModelContext();
     const { whereSql, targetCols } = await this.buildWhereClause(tableName, [], relationships, undefined, rlsRules);
-    const colType = targetCols.get(column);
-    if (colType === undefined) {
-      throw new HttpError(rlsRules ? 403 : 400, "Invalid slicer column.");
-    }
+    this.assertColumn(targetCols, column, rlsRules);
     const colExpr = `${qTable}.${qCol}`;
     const extraWhere = whereSql ? `${whereSql} AND ${colExpr} IS NOT NULL` : `WHERE ${colExpr} IS NOT NULL`;
     const slicerSql = `SELECT DISTINCT ${colExpr} AS "val" FROM ${qTable} ${extraWhere} ORDER BY "val" ASC LIMIT ${MAX_SLICER_VALUES}`;
     const slicerBudgetMsg = "Slicer values exceed the output size limit.";
-    await this.preflightBudget(
-      slicerSql,
-      [{ name: "val", type: colType }],
-      MAX_SLICER_VALUES,
-      this.limits.maxSlicerOutputBytes,
-      "Slicer values exceed the row limit.",
-      slicerBudgetMsg,
-      { includeObjectKeys: false, signal: options?.signal }
-    );
+    // The reader counts the per-row object wrappers. The API returns the values.
+    const objectOverhead = MAX_SLICER_VALUES * '{"val":}'.length;
     const rows = await this.db.queryBounded<{ val: string | number }>(slicerSql, {
       maxRows: MAX_SLICER_VALUES,
-      maxBytes: this.limits.maxSlicerOutputBytes,
+      maxBytes: this.limits.maxSlicerOutputBytes + objectOverhead,
       rowLimitMessage: "Slicer values exceed the row limit.",
       byteLimitMessage: slicerBudgetMsg,
       signal: options?.signal,
