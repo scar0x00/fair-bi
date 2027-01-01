@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  typecheck-test-build:
+    name: Typecheck, Test, Build & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: bun run typecheck
+
+      - name: Run integration & MCP tests
+        run: bun test
+
+      - name: Build production frontend
+        run: bun run build
+
+      - name: Live server, API & MCP smoke test
+        run: |
+          smoke_dir=$(mktemp -d)
+          HOST=127.0.0.1 PORT=3100 FAIR_BI_DB_PATH="$smoke_dir/fair-bi.duckdb" \
+            bun run src/server/index.ts >"$smoke_dir/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$smoke_dir"' EXIT
+          base_url=http://127.0.0.1:3100
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 2 "$base_url/api/health" >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          if ! curl -fsS --max-time 5 "$base_url/api/health"; then
+            cat "$smoke_dir/server.log"
+            exit 1
+          fi
+          echo ""
+          curl -fsS --max-time 5 "$base_url/" | cmp dist/web/index.html -
+          curl -fsS --max-time 5 -X POST "$base_url/mcp" \
+            -H "content-type: application/json" \
+            -H "accept: application/json, text/event-stream" \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            | grep -F '"name":"run_ts_query"' >/dev/null
+
+  motion-and-ui-lint:
+    name: UI & Motion Guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: "Verify no forbidden CSS motion patterns (transition-all / scale-0)"
+        run: |
+          if grep -rnE 'transition[[:space:]]*:[[:space:]]*all\b|transition-all\b' src/web; then
+            echo "Error: Use explicit CSS transition properties instead of 'transition: all' / 'transition-all'."
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+          if grep -rnE 'scale\([[:space:]]*0(\.0+)?[[:space:]]*\)|(^|[^[:alnum:]_-])scale-0($|[^[:alnum:]_.-])' src/web; then
+            echo "Error: Avoid 'scale(0)' / 'scale-0' entrances; start from scale(0.95) + opacity: 0."
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+          echo "UI & Motion guardrails passed."
+
+  docker-build:
+    name: Docker Container Build
+    runs-on: ubuntu-latest
+    needs: [typecheck-test-build]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: fair-bi:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test container startup
+        run: |
+          docker run -d --name fair-bi-ci -p 127.0.0.1:3101:3000 fair-bi:ci
+          trap 'docker rm -fv fair-bi-ci >/dev/null' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 2 http://127.0.0.1:3101/api/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          if ! curl -fsS --max-time 5 http://127.0.0.1:3101/api/health; then
+            docker logs fair-bi-ci
+            exit 1
+          fi
