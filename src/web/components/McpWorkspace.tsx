@@ -1,0 +1,374 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  Bot,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Play,
+  RefreshCw,
+  Shield,
+  Terminal,
+  Wrench,
+  AlertCircle,
+  BookOpen,
+} from "lucide-react";
+import type { McpAuditEntry } from "@shared/types";
+import { api } from "@web/lib/api";
+
+interface McpWorkspaceProps {
+  onDataChanged: () => void;
+  onNotify: (msg: string) => void;
+}
+
+interface McpInfoState {
+  endpoint: string;
+  transport: string;
+  authRequired: boolean;
+  tools: { name: string; category: string; description: string; sampleArgs: Record<string, unknown> }[];
+  resources: { uri: string; description: string }[];
+  prompts: { name: string; description: string }[];
+  logs: McpAuditEntry[];
+}
+
+export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
+  const [info, setInfo] = useState<McpInfoState | null>(null);
+  const [selectedTool, setSelectedTool] = useState<string>("list_datasets");
+  const [argsDraft, setArgsDraft] = useState<string>("{}");
+  const [testing, setTesting] = useState(false);
+  const [testOutput, setTestOutput] = useState<string>("");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [snippetTab, setSnippetTab] = useState<"http" | "stdio">("http");
+
+  const loadInfo = useCallback(async () => {
+    const data = await api.getMcpInfo();
+    setInfo(data);
+  }, []);
+
+  useEffect(() => {
+    loadInfo().catch(() => {});
+  }, [loadInfo]);
+
+  const handleSelectTool = (toolName: string) => {
+    setSelectedTool(toolName);
+    const tool = info?.tools.find((t) => t.name === toolName);
+    setArgsDraft(JSON.stringify(tool?.sampleArgs ?? {}, null, 2));
+  };
+
+  const handleCopy = (key: string, text: string) => {
+    navigator.clipboard.writeText(text).catch(() => {});
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1800);
+    onNotify("Copied to clipboard");
+  };
+
+  const handleTestTool = async () => {
+    setTesting(true);
+    try {
+      const parsedArgs = JSON.parse(argsDraft || "{}") as Record<string, unknown>;
+      const res = await api.testMcpTool(selectedTool, parsedArgs);
+      setTestOutput(JSON.stringify(res.response, null, 2));
+      await loadInfo();
+      if (
+        ["import_dataset", "create_or_update_query", "run_ts_query", "refresh_all_queries", "create_measure", "create_relationship", "create_report", "add_or_update_visual"].includes(
+          selectedTool
+        )
+      ) {
+        onDataChanged();
+      }
+      onNotify(`MCP tool "${selectedTool}" executed`);
+    } catch (err) {
+      setTestOutput(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const endpoint = info?.endpoint ?? `${window.location.origin}/mcp`;
+
+  const httpConfigSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        "fair-bi": {
+          type: "streamable-http",
+          url: endpoint,
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const stdioConfigSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        "fair-bi": {
+          command: "bun",
+          args: ["run", "mcp:stdio"],
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const categories = Array.from(new Set((info?.tools ?? []).map((t) => t.category)));
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden md:flex-row">
+      {/* Mobile Tool Picker */}
+      <div className="flex items-center gap-2 border-b border-[#E4E8E0] bg-white px-4 py-2 md:hidden">
+        <Wrench className="h-4 w-4 shrink-0 text-[#3B7A57]" />
+        <select
+          value={selectedTool}
+          onChange={(e) => handleSelectTool(e.target.value)}
+          className="min-w-0 flex-1 rounded-full border border-[#E4E8E0] bg-[#F8F9F7] px-3 py-1.5 font-mono-code text-[12px] font-semibold text-[#111813]"
+        >
+          {(info?.tools ?? []).map((t) => (
+            <option key={t.name} value={t.name}>
+              {t.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Desktop Left Tool Catalog */}
+      <aside className="hidden w-80 shrink-0 flex-col border-r border-[#E4E8E0] bg-white md:flex">
+        <div className="flex items-center justify-between border-b border-[#E4E8E0] px-4 py-3">
+          <div>
+            <h2 className="text-[14px] font-semibold text-[#111813]">MCP Tools ({info?.tools.length ?? 0})</h2>
+            <p className="text-[11px] text-[#69756C]">Click any tool to test live</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadInfo()}
+            className="flex h-7 w-7 items-center justify-center rounded-full bg-[#F1F3EE] text-[#515D54] hover:bg-[#E4E8E0]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-4 overflow-y-auto p-3">
+          {categories.map((cat) => (
+            <div key={cat}>
+              <div className="px-2 pb-1.5 text-[11px] font-semibold text-[#69756C]">{cat}</div>
+              <div className="space-y-1">
+                {(info?.tools ?? [])
+                  .filter((t) => t.category === cat)
+                  .map((tool) => {
+                    const active = tool.name === selectedTool;
+                    return (
+                      <button
+                        key={tool.name}
+                        type="button"
+                        onClick={() => handleSelectTool(tool.name)}
+                        className={`w-full rounded-xl px-3 py-2 text-left transition-colors ${
+                          active ? "bg-[#111813] text-white" : "hover:bg-[#F1F3EE] text-[#111813]"
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <Wrench className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[#9FE870]" : "text-[#3B7A57]"}`} />
+                          <span className="truncate font-mono-code text-[12px] font-semibold">{tool.name}</span>
+                        </div>
+                        <p className={`mt-0.5 line-clamp-2 text-[11px] ${active ? "text-white/75" : "text-[#69756C]"}`}>
+                          {tool.description}
+                        </p>
+                      </button>
+                    );
+                  })}
+              </div>
+            </div>
+          ))}
+        </div>
+      </aside>
+
+      {/* Main Connection + Live Playground + Audit Log */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-y-auto p-4 pb-24 space-y-5 sm:p-5 md:pb-6">
+        {/* Connection Card */}
+        <div className="grid gap-4 lg:grid-cols-12">
+          <div className="rounded-2xl border border-[#E4E8E0] bg-white p-5 lg:col-span-7">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
+                  <Bot className="h-4.5 w-4.5" />
+                </span>
+                <div>
+                  <h1 className="text-[16px] font-bold text-[#111813]">Model Context Protocol Server</h1>
+                  <p className="text-[12px] text-[#515D54]">
+                    Connect Claude, Cursor, Codex, T3 Code, or custom agents directly to DuckDB, Bun TS queries, and reports.
+                  </p>
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#E5F7D4] px-2.5 py-1 text-[11px] font-semibold text-[#163300]">
+                <Shield className="h-3 w-3" />
+                {info?.authRequired ? "Bearer Protected" : "Open Local Mode"}
+              </span>
+            </div>
+
+            {/* Live Endpoint Pill */}
+            <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-[#E4E8E0] bg-[#F6F7F5] px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold text-[#515D54]">Streamable HTTP Endpoint</div>
+                <div className="truncate font-mono-code text-[13px] font-semibold text-[#111813]">{endpoint}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopy("endpoint", endpoint)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#111813] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#163300]"
+              >
+                {copiedKey === "endpoint" ? <Check className="h-3.5 w-3.5 text-[#9FE870]" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedKey === "endpoint" ? "Copied" : "Copy URL"}
+              </button>
+            </div>
+
+            {/* Resources & Prompts Summary */}
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              <div className="rounded-xl bg-[#FAFBF9] p-3 border border-[#ECEFE9]">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[#111813]">
+                  <BookOpen className="h-3.5 w-3.5 text-[#3B7A57]" /> Resources ({info?.resources.length ?? 0})
+                </div>
+                <div className="space-y-1 font-mono-code text-[11px] text-[#515D54]">
+                  {(info?.resources ?? []).map((r) => (
+                    <div key={r.uri} className="truncate">
+                      {r.uri}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#FAFBF9] p-3 border border-[#ECEFE9]">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[#111813]">
+                  <Terminal className="h-3.5 w-3.5 text-[#3B7A57]" /> Prompts ({info?.prompts.length ?? 0})
+                </div>
+                <div className="space-y-1 font-mono-code text-[11px] text-[#515D54]">
+                  {(info?.prompts ?? []).map((p) => (
+                    <div key={p.name} className="truncate">
+                      {p.name}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Client Setup Config Card */}
+          <div className="flex flex-col rounded-2xl border border-[#E4E8E0] bg-white p-5 lg:col-span-5">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-1 rounded-full bg-[#F1F3EE] p-1">
+                <button
+                  type="button"
+                  onClick={() => setSnippetTab("http")}
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
+                    snippetTab === "http" ? "bg-[#111813] text-white" : "text-[#515D54]"
+                  }`}
+                >
+                  HTTP / Docker
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSnippetTab("stdio")}
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
+                    snippetTab === "stdio" ? "bg-[#111813] text-white" : "text-[#515D54]"
+                  }`}
+                >
+                  Local stdio
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopy("snippet", snippetTab === "http" ? httpConfigSnippet : stdioConfigSnippet)}
+                className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2.5 py-1 text-[11px] font-semibold text-[#111813] hover:bg-[#F1F3EE]"
+              >
+                {copiedKey === "snippet" ? <Check className="h-3 w-3 text-[#3B7A57]" /> : <Copy className="h-3 w-3" />}
+                Copy JSON
+              </button>
+            </div>
+            <pre className="flex-1 overflow-auto rounded-xl bg-[#F6F7F5] p-3.5 font-mono-code text-[11px] leading-relaxed text-[#111813]">
+              {snippetTab === "http" ? httpConfigSnippet : stdioConfigSnippet}
+            </pre>
+            <p className="mt-2.5 text-[11px] text-[#69756C]">
+              Set <code className="font-mono-code text-[#111813]">FAIR_BI_MCP_TOKEN</code> in Docker to require Bearer auth.
+            </p>
+          </div>
+        </div>
+
+        {/* Interactive MCP Playground */}
+        <div className="rounded-2xl border border-[#E4E8E0] bg-white p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[14px] font-bold text-[#111813]">
+                Interactive Tool Playground · <span className="font-mono-code text-[#163300]">{selectedTool}</span>
+              </h2>
+              <p className="text-[12px] text-[#515D54]">
+                {info?.tools.find((t) => t.name === selectedTool)?.description}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={testing}
+              onClick={handleTestTool}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#9FE870] px-4 py-1.5 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              {testing ? "Calling /mcp..." : "Invoke via /mcp"}
+            </button>
+          </div>
+
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-[#515D54]">JSON Arguments</label>
+              <textarea
+                value={argsDraft}
+                onChange={(e) => setArgsDraft(e.target.value)}
+                rows={7}
+                className="w-full rounded-xl border border-[#E4E8E0] bg-[#FAFBF9] p-3 font-mono-code text-[12px] text-[#111813] focus:border-[#163300] focus:bg-white focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-[#515D54]">JSON-RPC Response</label>
+              <pre className="h-[178px] overflow-auto rounded-xl border border-[#E4E8E0] bg-[#F6F7F5] p-3 font-mono-code text-[11px] text-[#111813]">
+                {testOutput || "Click 'Invoke via /mcp' to send a real MCP tools/call request."}
+              </pre>
+            </div>
+          </div>
+        </div>
+
+        {/* Live MCP Audit Log */}
+        <div className="rounded-2xl border border-[#E4E8E0] bg-white p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Clock className="h-4 w-4 text-[#163300]" />
+              <h2 className="text-[14px] font-bold text-[#111813]">Recent Agent Activity</h2>
+            </div>
+            <span className="text-[11px] text-[#69756C] tabular-nums">{info?.logs.length ?? 0} logged calls</span>
+          </div>
+
+          {(info?.logs.length ?? 0) === 0 ? (
+            <div className="rounded-xl bg-[#F6F7F5] p-4 text-center text-[12px] text-[#69756C]">
+              No agent tool calls recorded yet. Test a tool above or connect an MCP client to see live telemetry here.
+            </div>
+          ) : (
+            <div className="divide-y divide-[#F1F3EE] overflow-hidden rounded-xl border border-[#ECEFE9]">
+              {info!.logs.slice(0, 12).map((log) => (
+                <div key={log.id} className="flex flex-wrap items-center justify-between gap-2 bg-white px-3.5 py-2.5 text-[12px]">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {log.status === "success" ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#3B7A57]" />
+                    ) : (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#B42318]" />
+                    )}
+                    <span className="font-mono-code font-semibold text-[#111813]">{log.toolName}</span>
+                    <span className="truncate text-[#515D54]">{log.summary}</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] text-[#69756C] tabular-nums">
+                    <span>{log.durationMs} ms</span>
+                    <span>{new Date(log.executedAt).toLocaleTimeString()}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

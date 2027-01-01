@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+*.duckdb
+*.duckdb.wal
+.DS_Store
+.agent/
+.codex/
+.gemini/
+.opencode/
+

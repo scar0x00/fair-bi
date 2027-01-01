@@ -1,0 +1,203 @@
+@import "tailwindcss";
+@import "@fontsource-variable/plus-jakarta-sans";
+@import "@fontsource-variable/jetbrains-mono";
+
+:root {
+  --bg-ground: #f6f7f5;
+  --bg-surface: #ffffff;
+  --bg-well: #f1f3ee;
+  --bg-subtle: #ebeee8;
+  --border-hairline: #e4e8e0;
+  --border-strong: #cfd6ca;
+
+  --ink-primary: #111813;
+  --ink-secondary: #515d54;
+  --ink-muted: #69756c;
+
+  --accent-lime: #9fe870;
+  --accent-lime-bright: #c9f84a;
+  --accent-lime-hover: #8fde5d;
+  --accent-forest: #163300;
+
+  --tint-mint-bg: #e5f7d4;
+  --tint-mint-ink: #163300;
+  --tint-mint-sub: #2d5514;
+
+  --tint-sky-bg: #e0f0ff;
+  --tint-sky-ink: #0b3359;
+  --tint-sky-sub: #245582;
+
+  --tint-butter-bg: #fef3ba;
+  --tint-butter-ink: #3c2f00;
+  --tint-butter-sub: #63510d;
+
+  --tint-blush-bg: #fce8f3;
+  --tint-blush-ink: #4f1436;
+  --tint-blush-sub: #7a2d5a;
+
+  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--bg-ground);
+    color: var(--ink-primary);
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+    letter-spacing: -0.02em;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  ::selection {
+    background-color: #c9f84a;
+    color: #163300;
+  }
+
+  * {
+    caret-color: #163300;
+    scrollbar-width: thin;
+    scrollbar-color: #d2d8ce transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid #163300;
+    outline-offset: 2px;
+  }
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Mobile-first Power BI Responsive Report Grid */
+.fair-report-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.fair-grid-item[data-kpi="true"] {
+  grid-column: span 6 / span 6;
+  min-height: 124px;
+}
+
+.fair-grid-item[data-kpi="false"] {
+  grid-column: span 12 / span 12;
+  height: 300px;
+}
+
+@media (min-width: 640px) {
+  .fair-report-grid {
+    gap: 1rem;
+  }
+  .fair-grid-item[data-kpi="false"] {
+    height: 330px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .fair-report-grid {
+    grid-auto-rows: 68px;
+  }
+  .fair-grid-item[data-kpi="true"],
+  .fair-grid-item[data-kpi="false"] {
+    grid-column: span var(--col-span, 6) / span var(--col-span, 6);
+    grid-row: span var(--row-span, 4) / span var(--row-span, 4);
+    min-height: 0;
+    height: auto;
+  }
+}
+
+/* Touch devices: keep card actions accessible without hover */
+@media (hover: none) {
+  .touch-visible {
+    opacity: 1 !important;
+  }
+}
+
+.mobile-safe-bottom {
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+}
+
+/* CodeMirror clean daylight framing */
+.cm-editor {
+  height: 100%;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  background-color: #ffffff;
+}
+
+.cm-editor.cm-focused {
+  outline: none;
+}
+
+.cm-gutters {
+  background-color: #f8f9f7 !important;
+  border-right: 1px solid #e4e8e0 !important;
+  color: #7c877f !important;
+}
+
+.cm-activeLine {
+  background-color: #f3f7ee !important;
+}
+
+.cm-activeLineGutter {
+  background-color: #ebf2e2 !important;
+  color: #163300 !important;
+  font-weight: 600;
+}
+
+@keyframes fair-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.skeleton-pulse {
+  animation: fair-pulse 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@media print {
+  header,
+  .no-print {
+    display: none !important;
+  }
+  body,
+  html,
+  #root {
+    background: #ffffff !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+}

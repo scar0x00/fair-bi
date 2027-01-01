@@ -1,0 +1,38 @@
+services:
+  fair-bi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fair-bi:latest
+    container_name: fair-bi
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - PORT=3000
+      - HOST=0.0.0.0
+      - FAIR_BI_DB_PATH=/data/fair-bi.duckdb
+      - FAIR_BI_AI_PROVIDER=${FAIR_BI_AI_PROVIDER:-litellm}
+      - FAIR_BI_AI_BASE_URL=${FAIR_BI_AI_BASE_URL:-http://litellm:4000/v1}
+      - FAIR_BI_AI_MODEL=${FAIR_BI_AI_MODEL:-gpt-4o-mini}
+      - FAIR_BI_AI_API_KEY=${FAIR_BI_AI_API_KEY:-}
+      - FAIR_BI_MCP_TOKEN=${FAIR_BI_MCP_TOKEN:-}
+    volumes:
+      - fair-bi-data:/data
+    restart: unless-stopped
+
+  # Optional sidecar: run `docker compose --profile litellm up -d`
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: fair-bi-litellm
+    profiles: ["litellm"]
+    ports:
+      - "4000:4000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    command: ["--port", "4000", "--host", "0.0.0.0"]
+    restart: unless-stopped
+
+volumes:
+  fair-bi-data:

@@ -1,0 +1,395 @@
+import { useEffect, useState } from "react";
+import { Check, Code, Copy, ExternalLink, Eye, Lock, Plus, Share2, Shield, Trash2 } from "lucide-react";
+import type { DatasetTable, EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
+import { api } from "@web/lib/api";
+
+interface SecurityWorkspaceProps {
+  datasets: DatasetTable[];
+  reports: Report[];
+  roles: RlsRole[];
+  activeRoleId: string | null;
+  onSelectPreviewRole: (roleId: string | null) => void;
+  onSecurityChanged: () => void;
+  onNotify: (msg: string) => void;
+}
+
+export function SecurityWorkspace({
+  datasets,
+  reports,
+  roles,
+  activeRoleId,
+  onSelectPreviewRole,
+  onSecurityChanged,
+  onNotify,
+}: SecurityWorkspaceProps) {
+  const [embeds, setEmbeds] = useState<EmbedLink[]>([]);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // New Role form
+  const [roleName, setRoleName] = useState("");
+  const [rolePerm, setRolePerm] = useState<"admin" | "editor" | "viewer">("viewer");
+  const [ruleTable, setRuleTable] = useState("sales_enriched");
+  const [ruleCol, setRuleCol] = useState("region");
+  const [ruleOp, setRuleOp] = useState<RlsRule["operator"]>("in");
+  const [ruleVals, setRuleVals] = useState("Europe");
+
+  // New Embed form
+  const [embName, setEmbName] = useState("");
+  const [embReportId, setEmbReportId] = useState("");
+  const [embRoleId, setEmbRoleId] = useState("");
+  const [embDays, setEmbDays] = useState("30");
+
+  const loadEmbeds = async () => {
+    const res = await api.listEmbeds();
+    setEmbeds(res.embeds);
+  };
+
+  useEffect(() => {
+    loadEmbeds().catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!embReportId && reports.length > 0) setEmbReportId(reports[0].id);
+  }, [reports, embReportId]);
+
+  const handleCreateRole = async () => {
+    if (!roleName.trim()) return;
+    const values = ruleVals
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await api.createRole({
+      name: roleName.trim(),
+      permission: rolePerm,
+      description: `RLS rule: ${ruleTable}.${ruleCol} ${ruleOp} (${values.join(", ")})`,
+      rules: values.length > 0 ? [{ tableName: ruleTable, column: ruleCol, operator: ruleOp, values }] : [],
+    });
+    setRoleName("");
+    onSecurityChanged();
+    onNotify(`Created RLS role "${roleName.trim()}"`);
+  };
+
+  const handleCreateEmbed = async () => {
+    if (!embReportId) return;
+    const rpt = reports.find((r) => r.id === embReportId);
+    await api.createEmbed({
+      name: embName.trim() || `${rpt?.name ?? "Report"} Embed`,
+      reportId: embReportId,
+      roleId: embRoleId || null,
+      allowFilters: true,
+      expiresInDays: Number(embDays) > 0 ? Number(embDays) : null,
+    });
+    setEmbName("");
+    await loadEmbeds();
+    onNotify("Created signed embed link");
+  };
+
+  const copyText = (key: string, text: string) => {
+    navigator.clipboard.writeText(text).catch(() => {});
+    setCopiedId(key);
+    setTimeout(() => setCopiedId(null), 1600);
+    onNotify("Copied to clipboard");
+  };
+
+  return (
+    <div className="mx-auto grid max-w-6xl gap-5 lg:grid-cols-2">
+      {/* Row-Level Security (RLS) Roles */}
+      <section className="flex flex-col rounded-2xl border border-[#E4E8E0] bg-white">
+        <div className="flex items-center justify-between border-b border-[#E4E8E0] px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#E0F0FF] text-[#0B3359]">
+              <Shield className="h-4 w-4" />
+            </span>
+            <div>
+              <h2 className="text-[15px] font-bold text-[#111813]">RBAC & Row-Level Security</h2>
+              <p className="text-[12px] text-[#69756C]">Server-enforced DuckDB row filters per role</p>
+            </div>
+          </div>
+          {activeRoleId && (
+            <button
+              type="button"
+              onClick={() => onSelectPreviewRole(null)}
+              className="rounded-full bg-[#FEF3BA] px-3 py-1 text-[11px] font-bold text-[#3C2F00]"
+            >
+              Reset View-As
+            </button>
+          )}
+        </div>
+
+        {/* Add Role Form */}
+        <div className="space-y-2 border-b border-[#E4E8E0] bg-[#FAFBF9] p-4 text-[12px]">
+          <div className="grid grid-cols-3 gap-2">
+            <input
+              value={roleName}
+              onChange={(e) => setRoleName(e.target.value)}
+              placeholder="Role name (e.g. APAC Sales)"
+              className="col-span-2 rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
+            />
+            <select
+              value={rolePerm}
+              onChange={(e) => setRolePerm(e.target.value as "admin" | "editor" | "viewer")}
+              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
+            >
+              <option value="viewer">Viewer</option>
+              <option value="editor">Editor</option>
+              <option value="admin">Admin</option>
+            </select>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <select
+              value={ruleTable}
+              onChange={(e) => {
+                const t = e.target.value;
+                setRuleTable(t);
+                const ds = datasets.find((d) => d.name === t);
+                setRuleCol(ds?.columns[0]?.name ?? "");
+              }}
+              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
+            >
+              {datasets.map((d) => (
+                <option key={d.name} value={d.name}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={ruleCol}
+              onChange={(e) => setRuleCol(e.target.value)}
+              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5 font-mono-code"
+            >
+              {(datasets.find((d) => d.name === ruleTable)?.columns ?? []).map((c) => (
+                <option key={c.name} value={c.name}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={ruleOp}
+              onChange={(e) => setRuleOp(e.target.value as RlsRule["operator"])}
+              className="rounded-lg border border-[#E4E8E0] bg-white px-2 py-1.5"
+            >
+              <option value="in">IN</option>
+              <option value="eq">=</option>
+              <option value="neq">NOT IN</option>
+            </select>
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={ruleVals}
+              onChange={(e) => setRuleVals(e.target.value)}
+              placeholder="Comma-separated values (e.g. Europe, Asia Pacific)"
+              className="flex-1 rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
+            />
+            <button
+              type="button"
+              onClick={handleCreateRole}
+              className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300]"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Role
+            </button>
+          </div>
+        </div>
+
+        {/* Roles List */}
+        <div className="divide-y divide-[#F1F3EE] p-4">
+          {roles.map((r) => {
+            const isPreviewing = activeRoleId === r.id;
+            return (
+              <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0 last:pb-0">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-[13px] font-semibold text-[#111813]">{r.name}</span>
+                    <span className="rounded-full bg-[#F1F3EE] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#515D54]">
+                      {r.permission}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {r.rules.map((rule, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded-md bg-[#F6F7F5] px-2 py-0.5 font-mono-code text-[10px] text-[#163300]"
+                      >
+                        {rule.tableName}.{rule.column} {rule.operator.toUpperCase()} [{rule.values.join(", ")}]
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectPreviewRole(isPreviewing ? null : r.id);
+                      onNotify(isPreviewing ? "Exited View-As role" : `Viewing reports as "${r.name}"`);
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
+                      isPreviewing
+                        ? "bg-[#9FE870] text-[#122B05]"
+                        : "border border-[#E4E8E0] bg-white text-[#111813] hover:bg-[#F1F3EE]"
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" /> {isPreviewing ? "Active" : "View As"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.deleteRole(r.id);
+                      if (activeRoleId === r.id) onSelectPreviewRole(null);
+                      onSecurityChanged();
+                      onNotify("Deleted role");
+                    }}
+                    className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Signed Embed Links */}
+      <section className="flex flex-col rounded-2xl border border-[#E4E8E0] bg-white">
+        <div className="flex items-center justify-between border-b border-[#E4E8E0] px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
+              <Share2 className="h-4 w-4" />
+            </span>
+            <div>
+              <h2 className="text-[15px] font-bold text-[#111813]">Signed Embed Sharing</h2>
+              <p className="text-[12px] text-[#69756C]">HMAC-signed read-only links locked to an RLS role</p>
+            </div>
+          </div>
+          <span className="rounded-full bg-[#F1F3EE] px-2.5 py-1 text-[11px] font-semibold text-[#515D54] tabular-nums">
+            {embeds.length} links
+          </span>
+        </div>
+
+        {/* Add Embed Form */}
+        <div className="space-y-2 border-b border-[#E4E8E0] bg-[#FAFBF9] p-4 text-[12px]">
+          <input
+            value={embName}
+            onChange={(e) => setEmbName(e.target.value)}
+            placeholder="Share label (e.g. Board Deck Embed - Europe)"
+            className="w-full rounded-lg border border-[#E4E8E0] bg-white px-3 py-1.5"
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <select
+              value={embReportId}
+              onChange={(e) => setEmbReportId(e.target.value)}
+              className="rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
+            >
+              {reports.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={embRoleId}
+              onChange={(e) => setEmbRoleId(e.target.value)}
+              className="rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
+            >
+              <option value="">No RLS restriction (Full data)</option>
+              {roles.map((r) => (
+                <option key={r.id} value={r.id}>
+                  Lock to: {r.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              value={embDays}
+              onChange={(e) => setEmbDays(e.target.value)}
+              className="flex-1 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
+            >
+              <option value="7">Expires in 7 days</option>
+              <option value="30">Expires in 30 days</option>
+              <option value="90">Expires in 90 days</option>
+              <option value="0">Never expires</option>
+            </select>
+            <button
+              type="button"
+              onClick={handleCreateEmbed}
+              className="inline-flex items-center gap-1 rounded-full bg-[#9FE870] px-4 py-1.5 font-bold text-[#122B05] hover:bg-[#8FDE5D]"
+            >
+              <Lock className="h-3.5 w-3.5" /> Create Embed
+            </button>
+          </div>
+        </div>
+
+        <div className="divide-y divide-[#F1F3EE] p-4">
+          {embeds.length === 0 ? (
+            <div className="rounded-xl bg-[#F6F7F5] p-5 text-center text-[12px] text-[#69756C]">
+              Create a signed embed link above to share a clean, RLS-enforced report via URL or iframe.
+            </div>
+          ) : (
+            embeds.map((emb) => {
+              const url = `${window.location.origin}/embed/${emb.token}`;
+              const iframe = `<iframe src="${url}" width="100%" height="760" frameborder="0" style="border-radius:16px"></iframe>`;
+              const rptName = reports.find((r) => r.id === emb.reportId)?.name ?? emb.reportId;
+              const roleNameLabel = roles.find((r) => r.id === emb.roleId)?.name;
+
+              return (
+                <div key={emb.id} className="space-y-2 py-3 first:pt-0 last:pb-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-[#111813]">{emb.name}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#69756C]">
+                        <span>{rptName}</span>
+                        {roleNameLabel && (
+                          <span className="rounded-full bg-[#E0F0FF] px-2 py-0.5 font-semibold text-[#0B3359]">
+                            RLS: {roleNameLabel}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.deleteEmbed(emb.id);
+                        await loadEmbeds();
+                        onNotify("Revoked embed link");
+                      }}
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => copyText(`url_${emb.id}`, url)}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-[#F8F9F7] px-2.5 py-1 text-[11px] font-semibold text-[#111813] hover:bg-[#ECEFE9]"
+                    >
+                      {copiedId === `url_${emb.id}` ? <Check className="h-3 w-3 text-[#3B7A57]" /> : <Copy className="h-3 w-3" />}
+                      Copy URL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyText(`if_${emb.id}`, iframe)}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-[#F8F9F7] px-2.5 py-1 text-[11px] font-semibold text-[#111813] hover:bg-[#ECEFE9]"
+                    >
+                      {copiedId === `if_${emb.id}` ? <Check className="h-3 w-3 text-[#3B7A57]" /> : <Code className="h-3 w-3" />}
+                      Copy &lt;iframe&gt;
+                    </button>
+                    <a
+                      href={url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#163300]"
+                    >
+                      <ExternalLink className="h-3 w-3" /> Preview
+                    </a>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
