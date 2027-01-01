@@ -178,6 +178,8 @@ describe("Transport security primitives and configuration", () => {
     expect(forwardedScheme(req({ forwarded: "for=203.0.113.5;proto=http", "x-forwarded-proto": "https" }))).toBe("invalid");
     expect(forwardedScheme(req({ forwarded: "for=203.0.113.5;proto=https", "x-forwarded-proto": "http" }))).toBe("invalid");
     expect(forwardedScheme(req({ forwarded: "for=1.1.1.1;proto=http, for=2.2.2.2;proto=https" }))).toBe("invalid");
+    expect(forwardedScheme(req({ forwarded: 'for=1.2.3.4;proto="https";foo="a\\"b"' }))).toBe("https");
+    expect(forwardedScheme(req({ forwarded: 'for=1.2.3.4;proto="ht\\tps"' }))).toBe("invalid");
   });
 
   test("enforces peer IP matching against trusted proxies and blocks spoofed Host or X-Forwarded-Proto", () => {
@@ -492,6 +494,11 @@ describe("HTTP transport enforcement (loopback vs remote plaintext and untrusted
       headers: { ...remoteHost, cookie: sessionCookie },
     });
     expect(rootWithCookie.status).toBe(426);
+
+    const rootWithDuplicateCookie = await fetch(`${base}/`, {
+      headers: { ...remoteHost, cookie: `fair_bi_session=; ${sessionCookie}` },
+    });
+    expect(rootWithDuplicateCookie.status).toBe(426);
 
     // 6. Spoofed proxy headers on loopback host without trusted proxy config disqualify loopback bypass
     const spoofedOnLoopback = await fetch(`${base}/api/reports`, {

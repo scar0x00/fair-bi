@@ -105,6 +105,7 @@ function splitUnquoted(input: string, separator: string): string[] | null {
       continue;
     }
     if (inQuotes && ch === "\\") {
+      current += ch;
       escaped = true;
       continue;
     }
@@ -312,7 +313,10 @@ export class AccessControl {
 
   hasCredentials(req: Request): boolean {
     if (req.headers.has("authorization")) return true;
-    return Boolean(new Bun.CookieMap(req.headers.get("cookie") ?? "").get(cookieName));
+    const cookie = req.headers.get("cookie");
+    if (!cookie) return false;
+    return Boolean(new Bun.CookieMap(cookie).get(cookieName)) ||
+      /(?:^|;)\s*fair_bi_session\s*=\s*[^;\s]/.test(cookie);
   }
 
   originAllowed(req: Request, url: URL, address: string) {
