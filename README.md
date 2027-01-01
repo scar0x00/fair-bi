@@ -47,6 +47,14 @@ Fair BI enforces HTTPS (`426 Upgrade Required` on plaintext HTTP) for all remote
 
 Use `FAIR_BI_ALLOWED_ORIGINS` for additional browser origins and `FAIR_BI_EMBED_FRAME_ORIGINS` for sites that may frame shared reports. Both accept comma-separated exact origins with no trailing slash. A shared report remains available as a standalone URL.
 
+### Client IP identity and request quotas
+
+Fair BI keeps separate rate-limit budgets for pre-authentication traffic (sign-in, unauthenticated API and MCP requests, and embed token verification) and authenticated traffic (keyed by credential and client IP), with independent windows and a higher aggregate ceiling per ingress peer. The in-memory rate-limit table is bounded and evicts expired entries and least-recently-used buckets.
+
+Client IPs are derived from forwarding headers only when the socket peer is listed in `FAIR_BI_TRUSTED_PROXIES`. From a trusted proxy, Fair BI reads `X-Forwarded-For` right to left and stops at the first address that is not a trusted proxy, or reads RFC 7239 `Forwarded: for=...` / `X-Real-IP`; malformed, missing, or conflicting values fall back to the proxy peer IP. Forwarding headers from untrusted peers, or when `FAIR_BI_TRUSTED_PROXIES` is unset, are ignored for quota accounting.
+
+Configure the reverse proxy to overwrite or strip client-supplied forwarding headers and to append or set the real client address. For stronger isolation, also enforce per-client rate limits at the reverse proxy or ingress controller, because the aggregate ceiling intentionally caps total traffic through a shared ingress.
+
 ## Workspace access and MCP
 
 The workspace token grants full Studio and REST access. REST clients can send it as `Authorization: Bearer <token>`. Browser sign-in exchanges it for an eight-hour HTTP-only session.
