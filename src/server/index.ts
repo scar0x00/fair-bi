@@ -23,16 +23,58 @@ import type {
   QuerySchedule, Relationship, Report, RlsRule, TsQuery,
 } from "@shared/types";
 
+export type FairBITlsConfig = {
+  cert: string | Buffer | ReturnType<typeof Bun.file>;
+  key: string | Buffer | ReturnType<typeof Bun.file>;
+  ca?: string | Buffer | ReturnType<typeof Bun.file>;
+  passphrase?: string;
+};
+
+function assertReadableTlsFile(filePath: string, envName: string) {
+  try {
+    if (!fs.statSync(filePath).isFile()) throw new Error("not a file");
+    fs.accessSync(filePath, fs.constants.R_OK);
+  } catch {
+    throw new Error(`${envName} must point to a readable file.`);
+  }
+}
+
+export function resolveTlsConfig(override?: FairBITlsConfig): FairBITlsConfig | undefined {
+  if (override) return override;
+  const certPath = process.env.FAIR_BI_TLS_CERT_FILE?.trim();
+  const keyPath = process.env.FAIR_BI_TLS_KEY_FILE?.trim();
+  const caPath = process.env.FAIR_BI_TLS_CA_FILE?.trim();
+  if (!certPath && !keyPath) {
+    if (caPath) {
+      throw new Error("FAIR_BI_TLS_CA_FILE requires FAIR_BI_TLS_CERT_FILE and FAIR_BI_TLS_KEY_FILE.");
+    }
+    return undefined;
+  }
+  if (!certPath || !keyPath) {
+    throw new Error("Both FAIR_BI_TLS_CERT_FILE and FAIR_BI_TLS_KEY_FILE must be set to enable TLS.");
+  }
+  assertReadableTlsFile(certPath, "FAIR_BI_TLS_CERT_FILE");
+  assertReadableTlsFile(keyPath, "FAIR_BI_TLS_KEY_FILE");
+  if (caPath) assertReadableTlsFile(caPath, "FAIR_BI_TLS_CA_FILE");
+  return {
+    cert: Bun.file(certPath),
+    key: Bun.file(keyPath),
+    ...(caPath ? { ca: Bun.file(caPath) } : {}),
+  };
+}
+
 export async function createFairBIServer(options?: {
   dbPath?: string;
   port?: number;
   hostname?: string;
   seed?: boolean;
   startScheduler?: boolean;
+  tls?: FairBITlsConfig;
 }) {
   const port = options?.port ?? Number(process.env.PORT ?? 3000);
   const hostname = options?.hostname ?? process.env.HOST ?? "127.0.0.1";
   const config = securityConfig(hostname);
+  const tls = resolveTlsConfig(options?.tls);
   const db = new FairBIDatabase(options?.dbPath);
   await db.init();
   const queryEngine = new BunQueryEngine(db);
@@ -82,7 +124,10 @@ export async function createFairBIServer(options?: {
   }
 
   function requestError(req: Request, error: unknown): Response {
-    if (error instanceof HttpError) return json({ error: error.message }, error.status);
+    if (error instanceof HttpError) {
+      const headers = error.status === 426 ? { upgrade: "TLS/1.2" } : undefined;
+      return Response.json({ error: error.message }, { status: error.status, headers });
+    }
     const requestId = crypto.randomUUID();
     console.error("[fair-bi] Request failed", { requestId, method: req.method, errorType: error instanceof Error ? error.name : "unknown" });
     return json({ error: "Internal server error.", requestId }, 500);
@@ -1123,6 +1168,7 @@ export async function createFairBIServer(options?: {
   const server = Bun.serve({
     port,
     hostname,
+    ...(tls ? { tls } : {}),
     maxRequestBodySize: 16 * 1024 * 1024,
     async fetch(req, server) {
       const url = new URL(req.url);
@@ -1131,15 +1177,19 @@ export async function createFairBIServer(options?: {
       const api = pathname.startsWith("/api/");
       const mcp = pathname === "/mcp";
       const session = pathname === "/session";
-      const respond = (res: Response) => secureResponse(res, req, url, access);
+      const embed = /^\/+embed(?:\/|$)/i.test(pathname);
+      const isHealth = pathname === "/api/health" && req.method === "GET";
+      const respond = (res: Response) => secureResponse(res, req, url, address, access);
       try {
+        if (!isHealth && (api || mcp || session || embed || access.hasCredentials(req))) {
+          access.requireTransport(req, url, address);
+        }
         if (api || mcp || session) {
-          if (!access.originAllowed(req, url)) throw new HttpError(403, "Origin is not allowed.");
+          if (!access.originAllowed(req, url, address)) throw new HttpError(403, "Origin is not allowed.");
           if (req.method === "OPTIONS") return respond(new Response(null, { status: 204 }));
-          const isHealth = pathname === "/api/health" && req.method === "GET";
           if (!isHealth) access.rateLimit(address, session && req.method === "POST");
-          if (session && req.method === "POST") return respond(await access.login(req, url));
-          if (session && req.method === "DELETE") return respond(access.logout(req, url));
+          if (session && req.method === "POST") return respond(await access.login(req, url, address));
+          if (session && req.method === "DELETE") return respond(access.logout(req, url, address));
           const embedResolve = req.method === "GET" && /^\/api\/embed\/[a-zA-Z0-9_-]+$/.test(pathname);
           const embedQuery = req.method === "POST" && ["/api/visuals/query", "/api/slicers/values"].includes(pathname);
           const principal = isHealth || embedResolve ? null : await access.authenticate(req, url, address, mcp);
@@ -1194,6 +1244,7 @@ export async function createFairBIServer(options?: {
     queryEngine,
     visualEngine,
     automation,
+    tlsEnabled: Boolean(tls),
     stop() {
       automation.stop();
       server.stop(true);
@@ -1210,6 +1261,7 @@ if (import.meta.main) {
   process.once("SIGINT", app.stop);
   const host = app.server.hostname;
   const port = app.server.port;
-  console.log(`[fair-bi] Web Studio:   http://${host}:${port}`);
-  console.log(`[fair-bi] MCP Endpoint: http://${host}:${port}/mcp`);
+  const scheme = app.tlsEnabled ? "https" : "http";
+  console.log(`[fair-bi] Web Studio:   ${scheme}://${host}:${port}`);
+  console.log(`[fair-bi] MCP Endpoint: ${scheme}://${host}:${port}/mcp`);
 }

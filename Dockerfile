@@ -34,6 +34,6 @@ USER bun
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD ["bun", "-e", "const request = await fetch('http://127.0.0.1:3000/api/health', {signal: AbortSignal.timeout(3000)}); if (!request.ok) process.exit(1);"]
+  CMD ["bun", "-e", "import tls from 'node:tls'; const cert = process.env.FAIR_BI_TLS_CERT_FILE?.trim(); const port = process.env.PORT ?? '3000'; const request = await fetch(`${cert ? 'https' : 'http'}://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(3000), ...(cert ? { tls: { ca: [...tls.rootCertificates, await Bun.file(cert).text()] } } : {}) }); if (!request.ok) process.exit(1);"]
 
 CMD ["bun", "run", "src/server/index.ts"]
