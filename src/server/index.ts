@@ -177,6 +177,7 @@ export async function createFairBIServer(options?: {
         const body = parseInput(schemas.toolTest, await requestJson(req));
         const rpcReq = new Request(`${url.origin}/mcp`, {
           method: "POST",
+          signal: req.signal,
           headers: {
             "content-type": "application/json",
             accept: "application/json, text/event-stream",
@@ -895,7 +896,7 @@ export async function createFairBIServer(options?: {
       }
 
       if (pathname === "/api/alerts/evaluate" && req.method === "POST") {
-        const alerts = await automation.evaluateAllAlerts();
+        const alerts = await automation.evaluateAllAlerts({ signal: req.signal, reportLimits: true });
         return json({ alerts });
       }
 
@@ -978,11 +979,11 @@ export async function createFairBIServer(options?: {
               : page.slicers.some((s) => s.tableName === filter.tableName && s.column === filter.column);
             if (!declared) throw new HttpError(403, "Filter is outside this embed.");
           }
-          return json(await visualEngine.runVisualQuery(visual, filters, verified.role?.rules));
+          return json(await visualEngine.runVisualQuery(visual, filters, verified.role?.rules, { signal: req.signal }));
         }
         if (!principal) throw new HttpError(401, "Authentication required.");
         const body = parseInput(schemas.visual, input);
-        return json(await visualEngine.runVisualQuery(body.visual, body.filters ?? [], await getRules(principal, body.roleId)));
+        return json(await visualEngine.runVisualQuery(body.visual, body.filters ?? [], await getRules(principal, body.roleId), { signal: req.signal }));
       }
 
       if (pathname === "/api/slicers/values" && req.method === "POST") {
@@ -994,11 +995,11 @@ export async function createFairBIServer(options?: {
           const report = verified.report;
           const slicer = report.pages.flatMap((page) => page.slicers).find((item) => item.id === body.slicerId);
           if (!slicer) throw new HttpError(403, "Slicer is outside this embed.");
-          return json({ values: await visualEngine.getSlicerValues(slicer.tableName, slicer.column, verified.role?.rules) });
+          return json({ values: await visualEngine.getSlicerValues(slicer.tableName, slicer.column, verified.role?.rules, { signal: req.signal }) });
         }
         if (!principal) throw new HttpError(401, "Authentication required.");
         const body = parseInput(schemas.slicer, input);
-        const values = await visualEngine.getSlicerValues(body.tableName, body.column, await getRules(principal, body.roleId));
+        const values = await visualEngine.getSlicerValues(body.tableName, body.column, await getRules(principal, body.roleId), { signal: req.signal });
         return json({ values });
       }
 
@@ -1106,6 +1107,7 @@ export async function createFairBIServer(options?: {
         const response = await askData.ask(body.question.trim(), {
           pageId: body.pageId,
           rlsRules: rules,
+          signal: req.signal,
         });
         return json(response);
       }

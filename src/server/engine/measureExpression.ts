@@ -60,15 +60,16 @@ function column(name: string) {
   return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name) ? quoteIdent(name) : invalid();
 }
 
-function compileTs(source: string) {
-  type Eval = (rows: MeasureRows) => Value;
-  return visit<Eval>(parse(source), {
+export function compileTsMeasure(source: string) {
+  type Eval = (rows: MeasureRows, rowCount?: number) => Value;
+  const columns = new Set<string>();
+  const evaluate = visit<Eval>(parse(source), {
     literal: (value) => () => value,
     identifier: invalid,
-    unary: (op, value) => (rows) => op === "-" ? -Number(value(rows)) : Number(value(rows)),
-    binary: (op, left, right) => (rows) => {
-      const a = left(rows);
-      const b = right(rows);
+    unary: (op, value) => (rows, rowCount) => op === "-" ? -Number(value(rows, rowCount)) : Number(value(rows, rowCount)),
+    binary: (op, left, right) => (rows, rowCount) => {
+      const a = left(rows, rowCount);
+      const b = right(rows, rowCount);
       switch (op) {
         case "+": return Number(a) + Number(b);
         case "-": return Number(a) - Number(b);
@@ -84,14 +85,15 @@ function compileTs(source: string) {
         default: return invalid();
       }
     },
-    condition: (test, yes, no) => (rows) => test(rows) ? yes(rows) : no(rows),
+    condition: (test, yes, no) => (rows, rowCount) => test(rows, rowCount) ? yes(rows, rowCount) : no(rows, rowCount),
     call(name, args) {
       if (!aggregates.has(name)) return invalid();
-      if (name === "count" && args.length === 0) return (rows) => rows.length;
+      if (name === "count" && args.length === 0) return (rows, rowCount) => rowCount ?? rows.length;
       const arg = args[0] as jsep.Literal | undefined;
       if (args.length !== 1 || arg?.type !== "Literal" || typeof arg.value !== "string") return invalid();
       const field = arg.value;
       column(field);
+      columns.add(field);
       return (rows) => {
         const values = rows.map((row) => Object.hasOwn(row, field) ? row[field] : null).filter((value) => value != null);
         if (name === "count") return values.length;
@@ -105,6 +107,13 @@ function compileTs(source: string) {
       };
     },
   });
+  return {
+    columns,
+    evaluate(rows: MeasureRows, rowCount?: number): number {
+      const value = Number(evaluate(rows, rowCount));
+      return Number.isFinite(value) ? Math.round(value * 10_000) / 10_000 : 0;
+    },
+  };
 }
 
 export function compileDuckDbMeasure(source: string): string {
@@ -135,11 +144,10 @@ export function compileDuckDbMeasure(source: string): string {
 }
 
 export function validateMeasure(kind: Measure["kind"], expression: string) {
-  if (kind === "ts") compileTs(expression);
+  if (kind === "ts") compileTsMeasure(expression);
   else compileDuckDbMeasure(expression);
 }
 
-export function evalTsMeasure(source: string, rows: MeasureRows): number {
-  const value = Number(compileTs(source)(rows));
-  return Number.isFinite(value) ? Math.round(value * 10_000) / 10_000 : 0;
+export function evalTsMeasure(source: string, rows: MeasureRows, rowCount?: number): number {
+  return compileTsMeasure(source).evaluate(rows, rowCount);
 }

@@ -1,4 +1,13 @@
-import { DuckDBInstance, type DuckDBConnection, type DuckDBValue, type DuckDBResultReader } from "@duckdb/node-api";
+import {
+  DuckDBInstance,
+  DuckDBTypeId,
+  JsonDuckDBValueConverter,
+  type DuckDBConnection,
+  type DuckDBPreparedStatement,
+  type DuckDBResult,
+  type DuckDBResultReader,
+  type DuckDBValue,
+} from "@duckdb/node-api";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -35,7 +44,7 @@ const EMBED_COLUMNS = `(
   created_at VARCHAR NOT NULL
 )`;
 
-function quoteCatalogIdentifier(name: string): string {
+export function quoteDuckDbIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
@@ -51,7 +60,7 @@ async function rewriteDuckDBFile(sourcePath: string): Promise<void> {
       const conn = await instance.connect();
       try {
         const [[name]] = (await conn.runAndReadAll("SELECT current_database()")).getRows();
-        const source = quoteCatalogIdentifier(String(name));
+        const source = quoteDuckDbIdentifier(String(name));
         const target = `bi_secret_compact_${randomUUID().replaceAll("-", "")}`;
         await conn.run(`SET allowed_directories = [${escapeSqlLiteral(stagingDir)}]`);
         await conn.run("SET enable_external_access = false");
@@ -139,6 +148,102 @@ export interface MetadataTransaction {
   exec(sql: string, params?: DuckDBValue[]): Promise<void>;
   query<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T[]>;
   one<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T | null>;
+}
+
+export interface BoundedQueryOptions {
+  maxRows: number;
+  maxBytes: number;
+  params?: DuckDBValue[];
+  rowLimitMessage?: string;
+  byteLimitMessage?: string;
+  signal?: AbortSignal;
+}
+
+export function checkQueryAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new HttpError(503, "Visual query was cancelled.");
+}
+
+/** Count UTF-8 bytes for JSON-compatible data, stopping once the limit is exceeded. */
+export function jsonBytes(value: unknown, limit: number): number {
+  let bytes = 0;
+  function addString(text: string): void {
+    bytes += 2 + Buffer.byteLength(text);
+    for (let i = 0; i < text.length && bytes <= limit; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 34 || code === 92) {
+        bytes += 1; // Quotes and backslashes.
+      } else if (code < 32) {
+        bytes += code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 1 : 5;
+      } else if (code >= 0xd800 && code <= 0xdfff) {
+        const next = text.charCodeAt(i + 1);
+        if (code < 0xdc00 && next >= 0xdc00 && next <= 0xdfff) i += 1;
+        else bytes += 3; // JSON escapes lone surrogates as six ASCII bytes.
+      }
+    }
+  }
+  function add(item: unknown): void {
+    if (typeof item === "string") {
+      addString(item);
+    } else if (item === null || typeof item !== "object") {
+      bytes += (JSON.stringify(item) ?? "null").length;
+    } else if (Array.isArray(item)) {
+      bytes += 2;
+      for (let index = 0; index < item.length && bytes <= limit; index++) {
+        if (index > 0) bytes += 1;
+        add(item[index]);
+      }
+    } else {
+      bytes += 2;
+      let first = true;
+      const record = item as Record<string, unknown>;
+      for (const key in record) {
+        if (bytes > limit) break;
+        if (!Object.hasOwn(record, key) || record[key] === undefined) continue;
+        bytes += first ? 1 : 2;
+        first = false;
+        addString(key);
+        if (bytes <= limit) add(record[key]);
+      }
+    }
+  }
+  add(value);
+  return bytes;
+}
+
+async function nativeRowSizeSql(conn: DuckDBConnection, sql: string, source: string): Promise<string> {
+  const statement = await conn.prepare(sql);
+  try {
+    const names = Array.from({ length: statement.columnCount }, (_, index) => statement.columnName(index));
+    if (new Set(names.map((name) => name.toLowerCase())).size !== names.length) {
+      return `strlen(CAST(${source} AS VARCHAR))`;
+    }
+    const sizes = names.flatMap((name, index) => {
+      const column = `${source}.${quoteDuckDbIdentifier(name)}`;
+      switch (statement.columnTypeId(index)) {
+        case DuckDBTypeId.VARCHAR:
+          return [`COALESCE(strlen(CAST(${column} AS VARCHAR)), 0)`];
+        case DuckDBTypeId.BLOB:
+          return [`COALESCE(octet_length(${column}), 0)`];
+        case DuckDBTypeId.BIT:
+          return [`COALESCE(bit_length(${column}), 0)`];
+        case DuckDBTypeId.ENUM:
+        case DuckDBTypeId.ARRAY:
+        case DuckDBTypeId.LIST:
+        case DuckDBTypeId.STRUCT:
+        case DuckDBTypeId.MAP:
+        case DuckDBTypeId.UNION:
+        case DuckDBTypeId.VARIANT:
+        case DuckDBTypeId.BIGNUM:
+        case DuckDBTypeId.GEOMETRY:
+          return [`COALESCE(strlen(CAST(${column} AS VARCHAR)), 0)`];
+        default:
+          return []; // Fixed-size values are checked as part of the exact JSON budget.
+      }
+    });
+    return sizes.join(" + ") || "0::BIGINT";
+  } finally {
+    statement.destroySync();
+  }
 }
 
 export class FairBIDatabase {
@@ -247,7 +352,7 @@ export class FairBIDatabase {
       // Build a new file and replace the old one only after the copy commits.
       stagingDir = fs.mkdtempSync(path.join(path.dirname(metadataPath), ".fair-bi-embed-upgrade-"));
       const stagedPath = path.join(stagingDir, "metadata.duckdb");
-      const source = quoteCatalogIdentifier(String(name));
+      const source = quoteDuckDbIdentifier(String(name));
       const target = `bi_embed_upgrade_${randomUUID().replaceAll("-", "")}`;
       await conn.run(`SET allowed_directories = [${escapeSqlLiteral(stagingDir)}]`);
       await conn.run("SET enable_external_access = false");
@@ -263,7 +368,7 @@ export class FairBIDatabase {
       await conn.run(`DROP TABLE ${target}.main._bi_embeds`);
       await conn.run(`CREATE TABLE ${target}.main._bi_embeds ${EMBED_COLUMNS}`);
       for (const [schema, table] of tables.getRows()) {
-        const qualifiedTable = `${quoteCatalogIdentifier(String(schema))}.${quoteCatalogIdentifier(String(table))}`;
+        const qualifiedTable = `${quoteDuckDbIdentifier(String(schema))}.${quoteDuckDbIdentifier(String(table))}`;
         await conn.run(`INSERT INTO ${target}.${qualifiedTable} SELECT * FROM ${source}.${qualifiedTable}`);
       }
       await this.copyLegacyEmbedHashes(conn, source, target, columns);
@@ -317,7 +422,7 @@ export class FairBIDatabase {
       const source = await conn.runAndReadAll("SELECT database_name FROM duckdb_databases() WHERE path = ?", [dataPath]);
       const sourceName = source.getRows()[0]?.[0];
       if (typeof sourceName !== "string") throw new Error("Cannot locate legacy analytical catalog");
-      const sourceCatalog = quoteCatalogIdentifier(sourceName);
+      const sourceCatalog = quoteDuckDbIdentifier(sourceName);
       const known = await conn.runAndReadAll("SELECT table_name FROM information_schema.tables WHERE table_catalog = 'bi_metadata'");
       const knownTables = new Set(known.getRows().map(([name]) => String(name)));
       const copied = tables.filter((table) => knownTables.has(table));
@@ -440,6 +545,145 @@ export class FairBIDatabase {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Streams analytical rows under the connection queue. The synchronous callback
+   * consumes only rows that have passed both budgets.
+   */
+  async streamBounded<T = Record<string, unknown>>(
+    sql: string,
+    options: BoundedQueryOptions,
+    onRow: (row: T) => void
+  ): Promise<{ rowCount: number; bytes: number }> {
+    checkQueryAbort(options.signal);
+    return this.enqueue(() => this.readBounded(this.conn, sql, options, onRow));
+  }
+
+  private async readBounded<T>(
+    conn: DuckDBConnection,
+    sql: string,
+    options: BoundedQueryOptions,
+    onRow: (row: T) => void,
+    validate?: () => Promise<void>
+  ): Promise<{ rowCount: number; bytes: number }> {
+    const { maxRows, maxBytes, params, rowLimitMessage, byteLimitMessage, signal } = options;
+    checkQueryAbort(signal);
+    const byteError = () => new HttpError(413, byteLimitMessage ?? "Query result exceeds the host memory budget.");
+    const rowError = () => new HttpError(413, rowLimitMessage ?? "Query result exceeds the row limit.");
+    if (maxBytes < 2) throw byteError();
+
+    // Calculate variable-width sizes on the same rows we read, including for
+    // views. The exact JSON check below accounts for the driver's encoding.
+    const source = `"_fair_bi_rows_${randomUUID().replaceAll("-", "")}"`;
+    let timedOut = false;
+    const onAbort = () => conn.interrupt();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      conn.interrupt();
+    }, 8_000);
+    const checkInterrupted = () => {
+      checkQueryAbort(signal);
+      if (timedOut) throw new HttpError(503, "Visual query execution timed out.", { "Retry-After": "1" });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    let statement: DuckDBPreparedStatement | undefined;
+    let result: DuckDBResult | undefined;
+    try {
+      if (validate) await validate();
+      checkInterrupted();
+      const sizeSql = params ? `strlen(CAST(${source} AS VARCHAR))` : await nativeRowSizeSql(conn, sql, source);
+      checkInterrupted();
+      const guardedSql = `SELECT ${sizeSql}, ${source}.* FROM (${sql}) AS ${source}`;
+      statement = await conn.prepare(guardedSql);
+      if (params) statement.bind(params);
+      checkInterrupted();
+      result = await statement.stream();
+      const names = result.columnNames().slice(1);
+      let rowCount = 0;
+      let bytes = 2;
+      for (;;) {
+        checkInterrupted();
+        const chunk = await result.fetchChunk();
+        checkInterrupted();
+        if (!chunk || chunk.rowCount === 0) return { rowCount, bytes };
+        const rowsInChunk = chunk.rowCount;
+        const sizes = chunk.getColumnVector(0);
+        let nativeBytes = 0;
+        for (let index = 0; index < rowsInChunk; index++) {
+          if (rowCount + index >= maxRows) throw rowError();
+          nativeBytes += Number(sizes.getItem(index));
+          // DuckDB includes formatting such as whitespace and single quotes.
+          // Allow for that overhead before testing the exact JSON bytes.
+          if (nativeBytes > 2 * (maxBytes - bytes) + 32) throw byteError();
+        }
+        const columns = names.map((name, index) => ({ name, vector: chunk.getColumnVector(index + 1) }));
+        for (let index = 0; index < rowsInChunk; index++) {
+          const row: Record<string, unknown> = Object.create(null);
+          for (const { name, vector } of columns) {
+            row[name] = JsonDuckDBValueConverter(vector.getItem(index), vector.type, JsonDuckDBValueConverter);
+          }
+          if (rowCount > 0) bytes += 1;
+          bytes += jsonBytes(row, maxBytes - bytes);
+          if (bytes > maxBytes) throw byteError();
+          onRow(row as T);
+          rowCount += 1;
+          checkInterrupted();
+        }
+      }
+    } catch (err) {
+      checkInterrupted();
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      try {
+        result?.closeSync();
+      } finally {
+        statement?.destroySync();
+      }
+    }
+  }
+
+  async queryBounded<T = Record<string, unknown>>(
+    sql: string,
+    options: BoundedQueryOptions
+  ): Promise<T[]> {
+    const rows: T[] = [];
+    await this.streamBounded<T>(sql, options, (row) => {
+      rows.push(row);
+    });
+    return rows;
+  }
+
+  async readOnlySqlBounded(
+    sql: string,
+    options: { maxRows: number; maxBytes: number; signal?: AbortSignal }
+  ): Promise<Record<string, unknown>[]> {
+    if (!Number.isInteger(options.maxRows) || options.maxRows < 1 || options.maxRows > MAX_DATA_ROWS) {
+      throw new HttpError(400, "Invalid SQL row limit.");
+    }
+    checkQueryAbort(options.signal);
+    return this.enqueue(async () => {
+      checkQueryAbort(options.signal);
+      const conn = await this.instance.connect();
+      const rows: Record<string, unknown>[] = [];
+      try {
+        await this.readBounded<Record<string, unknown>>(
+          conn,
+          `SELECT * FROM query(${escapeSqlLiteral(sql)}) LIMIT ${options.maxRows}`,
+          options,
+          (row) => { rows.push(row); },
+          () => validateReadOnlySql(conn, sql)
+        );
+        return rows;
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(400, "Analytical query could not be executed.");
+      } finally {
+        conn.closeSync();
+      }
+    });
   }
 
   async readOnlySql(sql: string, limit = 500): Promise<Record<string, unknown>[]> {

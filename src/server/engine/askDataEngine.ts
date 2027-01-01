@@ -4,7 +4,7 @@ import { HttpError } from "../httpError";
 import { aggregate, format, identifier, parseInput, schemas, visualType } from "../schemas";
 import { safeFetch, outboundUrl } from "./safeFetch";
 import { SecretStorage } from "./secretStorage";
-import { FairBIDatabase, sanitizeIdentifier } from "../db/duckdb";
+import { FairBIDatabase, checkQueryAbort, sanitizeIdentifier } from "../db/duckdb";
 import { VisualQueryEngine } from "./visualQueryEngine";
 import type {
   AiProviderKind,
@@ -64,6 +64,7 @@ const llmVisual = z.object({
     numberFormat: format.optional(),
   }),
 });
+const SQL_TOOL_MAX_BYTES = 64_000;
 
 export class AskDataEngine {
   constructor(
@@ -201,15 +202,21 @@ export class AskDataEngine {
     return { datasets, measures };
   }
 
-  async ask(question: string, options?: { pageId?: string; rlsRules?: RlsRule[] }): Promise<AskDataResponse> {
-    const cfg = await this.getStoredConfig();
-    const { datasets, measures } = await this.loadSchemaContext();
+  async ask(question: string, options?: { pageId?: string; rlsRules?: RlsRule[]; signal?: AbortSignal }): Promise<AskDataResponse> {
+    const { cfg, datasets, measures } = await this.visualEngine.runWithLimit(async () => ({
+      cfg: await this.getStoredConfig(),
+      ...await this.loadSchemaContext(),
+    }), options?.signal);
     const canCallRemoteLlm = !options?.rlsRules && (Boolean(cfg.apiKey) || cfg.provider === "ollama");
 
     if (canCallRemoteLlm) {
       try {
         return await this.runLlmAgent(question, cfg, datasets, measures, options);
-      } catch {
+      } catch (err) {
+        checkQueryAbort(options?.signal);
+        if (err instanceof HttpError && (err.status === 413 || err.status === 429 || err.status === 503)) {
+          throw err;
+        }
         const fallback = await this.runLocalSchemaFallback(question, datasets, measures, options);
         return {
           ...fallback,
@@ -230,7 +237,7 @@ export class AskDataEngine {
     cfg: StoredAiConfig,
     datasets: DatasetTable[],
     measures: Measure[],
-    options?: { pageId?: string; rlsRules?: RlsRule[] }
+    options?: { pageId?: string; rlsRules?: RlsRule[]; signal?: AbortSignal }
   ): Promise<AskDataResponse> {
     const schemaSummary = datasets
       .map((d) => `- ${d.name} (${d.rowCount} rows): ${d.columns.map((c) => `${c.name}:${c.type}`).join(", ")}`)
@@ -265,10 +272,13 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
     const toolCalls: { name: string; summary: string }[] = [];
     let sqlUsed: string | undefined;
     let finalText = "";
+    const signal = options?.signal;
+    const fetchProvider = (endpoint: string, request: Parameters<typeof safeFetch>[1]) =>
+      this.visualEngine.runWithLimit(() => safeFetch(endpoint, { ...request, signal }), signal);
 
     if (cfg.provider === "anthropic") {
       // Native Anthropic Messages API
-      const res = await safeFetch(`${cfg.baseUrl.replace(/\/+$/, "")}/messages`, {
+      const res = await fetchProvider(`${cfg.baseUrl.replace(/\/+$/, "")}/messages`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -312,7 +322,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
       if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
 
       for (let step = 0; step < 3; step++) {
-        const res = await safeFetch(endpoint, {
+        const res = await fetchProvider(endpoint, {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -334,12 +344,15 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
             const args = parseInput(schemas.sql, JSON.parse(tc.function.arguments));
             let resultText = JSON.stringify({ error: "The analytical query was rejected." });
             try {
-              const rows = await this.db.readOnlySql(args.sql, 25);
+              const rows = await this.visualEngine.runWithLimit(
+                () => this.db.readOnlySqlBounded(args.sql, { maxRows: 25, maxBytes: SQL_TOOL_MAX_BYTES, signal }),
+                signal
+              );
               sqlUsed = args.sql;
               toolCalls.push({ name: "run_sql", summary: `${rows.length} rows` });
-              const encoded = JSON.stringify(rows);
-              if (encoded.length <= 64_000) resultText = encoded;
+              resultText = JSON.stringify(rows);
             } catch (err) {
+              if (err instanceof HttpError && (err.status === 413 || err.status === 429 || err.status === 503)) throw err;
               if (!(err instanceof HttpError)) throw err;
             }
             messages.push({ role: "tool", tool_call_id: tc.id, content: resultText });
@@ -391,7 +404,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
       numberFormat: vSpec?.numberFormat || "number",
     };
 
-    const data = await this.visualEngine.runVisualQuery(visual, [], options?.rlsRules);
+    const data = await this.visualEngine.runVisualQuery(visual, [], options?.rlsRules, { signal: options?.signal });
     return {
       mode: "llm",
       providerLabel: `${AI_PROVIDER_PRESETS[cfg.provider].label} · ${cfg.model}`,
@@ -411,7 +424,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
     question: string,
     datasets: DatasetTable[],
     measures: Measure[],
-    options?: { pageId?: string; rlsRules?: RlsRule[] }
+    options?: { pageId?: string; rlsRules?: RlsRule[]; signal?: AbortSignal }
   ): Promise<AskDataResponse> {
     const q = question.toLowerCase();
 
@@ -555,9 +568,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
       numberFormat,
     };
 
-    const data = await this.visualEngine.runVisualQuery(visual, [], options?.rlsRules);
-
-    // Construct crisp natural-language summary from the real DuckDB rows
+    const data = await this.visualEngine.runVisualQuery(visual, [], options?.rlsRules, { signal: options?.signal });
     let answer = "";
     if (type === "kpi" || type === "gauge") {
       const val = Number(data.rows[0]?.y_0 ?? 0);

@@ -349,7 +349,7 @@ async function loadWorkspaceSnapshot(db: FairBIDatabase) {
 }
 
 export function createFairBIMcpServer(
-  deps: FairBIMcpDeps, principal: Principal = { permission: "admin", role: null }
+  deps: FairBIMcpDeps, principal: Principal = { permission: "admin", role: null }, requestSignal?: AbortSignal
 ): McpServer {
   const scopedTools = new Set(["list_reports", "query_visual_data", "ask_data"]);
   const workspaceAdmin = hasWorkspaceAdmin(principal);
@@ -362,13 +362,13 @@ export function createFairBIMcpServer(
 
   function wrapTool<TArgs>(
     toolName: string,
-    fn: (args: TArgs) => Promise<{ data: unknown; summary: string }>
+    fn: (args: TArgs, signal: AbortSignal) => Promise<{ data: unknown; summary: string }>
   ) {
-    return async (args: TArgs) => {
+    return async (args: TArgs, { signal }: { signal: AbortSignal }) => {
       const start = performance.now();
       try {
         if (!workspaceAdmin && !scopedTools.has(toolName)) throw new HttpError(403, "Permission denied.");
-        const { data } = await fn(args);
+        const { data } = await fn(args, requestSignal ? AbortSignal.any([requestSignal, signal]) : signal);
         await logMcpCall(db, toolName, args, "success", performance.now() - start);
         return {
           content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
@@ -376,11 +376,15 @@ export function createFairBIMcpServer(
       } catch (err) {
         const requestId = crypto.randomUUID();
         const msg = err instanceof HttpError ? err.message : `Tool failed. Reference ${requestId}.`;
+        const retryAfter = err instanceof HttpError && new Headers(err.headers).get("Retry-After");
         if (!(err instanceof HttpError)) console.error("[fair-bi] MCP tool failed", { requestId, toolName });
         await logMcpCall(db, toolName, args, "error", performance.now() - start);
         return {
           isError: true,
           content: [{ type: "text" as const, text: `Error in ${toolName}: ${msg}` }],
+          ...(err instanceof HttpError ? {
+            structuredContent: { status: err.status, ...(retryAfter ? { retryAfter: Number(retryAfter) } : {}) },
+          } : {}),
         };
       }
     };
@@ -862,7 +866,7 @@ export function createFairBIMcpServer(
       legendField: z.string().optional(),
       filters: z.array(activeFilter).max(32).optional(),
     },
-    wrapTool("query_visual_data", async (input) => {
+    wrapTool("query_visual_data", async (input, signal) => {
       const res = await visualEngine.runVisualQuery(
         {
           id: "mcp_adhoc",
@@ -879,7 +883,8 @@ export function createFairBIMcpServer(
           legendField: input.legendField,
         },
         input.filters ?? [],
-        principal.role?.rules
+        principal.role?.rules,
+        { signal }
       );
       return { data: res, summary: `Queried ${input.tableName} (${res.rows.length} groups in ${res.durationMs}ms)` };
     })
@@ -892,9 +897,9 @@ export function createFairBIMcpServer(
     {
       action: z.enum(["list", "evaluate_alerts"]).default("list"),
     },
-    wrapTool("manage_alerts_and_schedules", async ({ action }) => {
+    wrapTool("manage_alerts_and_schedules", async ({ action }, signal) => {
       if (action === "evaluate_alerts") {
-        const alerts = await automation.evaluateAllAlerts();
+        const alerts = await automation.evaluateAllAlerts({ signal, reportLimits: true });
         return { data: { alerts }, summary: `Evaluated ${alerts.length} data alerts` };
       }
       const [schedules, alerts] = await Promise.all([automation.listSchedules(), automation.listAlerts()]);
@@ -951,8 +956,8 @@ export function createFairBIMcpServer(
     {
       question: z.string().trim().min(1).max(4000),
     },
-    wrapTool("ask_data", async ({ question }) => {
-      const res = await askData.ask(question, { rlsRules: principal.role?.rules });
+    wrapTool("ask_data", async ({ question }, signal) => {
+      const res = await askData.ask(question, { rlsRules: principal.role?.rules, signal });
       return {
         data: res,
         summary: `Ask Data (${res.mode}): ${res.visual.type} on ${res.visual.tableName}`,
@@ -1100,7 +1105,7 @@ Use describe_dataset and run_sql to compare time periods and segment contributio
 
 export async function handleMcpHttpRequest(req: Request, deps: FairBIMcpDeps, principal: Principal): Promise<Response> {
   const parsedBody = req.method === "POST" ? await requestJson(req, false, 256 * 1024) : undefined;
-  const server = createFairBIMcpServer(deps, principal);
+  const server = createFairBIMcpServer(deps, principal, req.signal);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, // stateless mode: every agent & container client works seamlessly
     enableJsonResponse: true,
