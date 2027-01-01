@@ -13,6 +13,10 @@ concurrency:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   typecheck-test-build:
     name: Typecheck, Test, Build & Smoke
@@ -20,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -40,21 +46,27 @@ jobs:
 
       - name: Live server, API & MCP smoke test
         run: |
-          PORT=3100 FAIR_BI_DB_PATH=/tmp/ci-fair-bi.duckdb bun run src/server/index.ts >/tmp/ci-server.log 2>&1 &
-          PID=$!
+          smoke_dir=$(mktemp -d)
+          HOST=127.0.0.1 PORT=3100 FAIR_BI_DB_PATH="$smoke_dir/fair-bi.duckdb" \
+            bun run src/server/index.ts >"$smoke_dir/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$smoke_dir"' EXIT
+          base_url=http://127.0.0.1:3100
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3100/api/health >/dev/null 2>&1; then break; fi
+            if curl -fsS --max-time 2 "$base_url/api/health" >/dev/null 2>&1; then break; fi
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:3100/api/health
+          if ! curl -fsS --max-time 5 "$base_url/api/health"; then
+            cat "$smoke_dir/server.log"
+            exit 1
+          fi
           echo ""
-          curl -fsS http://127.0.0.1:3100/ | grep -q "Fair BI"
-          curl -fsS -X POST http://127.0.0.1:3100/mcp \
+          curl -fsS --max-time 5 "$base_url/" | cmp dist/web/index.html -
+          curl -fsS --max-time 5 -X POST "$base_url/mcp" \
             -H "content-type: application/json" \
             -H "accept: application/json, text/event-stream" \
-            -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | grep -q "run_ts_query"
-          kill $PID || true
-          wait $PID || true
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            | grep -F '"name":"run_ts_query"' >/dev/null
 
   motion-and-ui-lint:
     name: UI & Motion Guardrails
@@ -62,16 +74,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: "Verify no forbidden CSS motion patterns (transition-all / scale-0)"
         run: |
-          if grep -rnE "transition:\s*all\b|transition-all\b" src/web; then
+          if grep -rnE 'transition[[:space:]]*:[[:space:]]*all\b|transition-all\b' src/web; then
             echo "Error: Use explicit CSS transition properties instead of 'transition: all' / 'transition-all'."
             exit 1
+          else
+            test "$?" -eq 1
           fi
-          if grep -rnE "scale\(0\)" src/web; then
-            echo "Error: Avoid 'scale(0)' entrances; start from scale(0.95) + opacity: 0."
+          if grep -rnE 'scale\([[:space:]]*0(\.0+)?[[:space:]]*\)|(^|[^[:alnum:]_-])scale-0($|[^[:alnum:]_.-])' src/web; then
+            echo "Error: Avoid 'scale(0)' / 'scale-0' entrances; start from scale(0.95) + opacity: 0."
             exit 1
+          else
+            test "$?" -eq 1
           fi
           echo "UI & Motion guardrails passed."
 
@@ -82,6 +100,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -98,10 +118,13 @@ jobs:
 
       - name: Smoke test container startup
         run: |
-          docker run -d --name fair-bi-ci -p 3101:3000 fair-bi:ci
+          docker run -d --name fair-bi-ci -p 127.0.0.1:3101:3000 fair-bi:ci
+          trap 'docker rm -fv fair-bi-ci >/dev/null' EXIT
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3101/api/health >/dev/null 2>&1; then break; fi
+            if curl -fsS --max-time 2 http://127.0.0.1:3101/api/health >/dev/null 2>&1; then break; fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:3101/api/health
-          docker rm -f fair-bi-ci
+          if ! curl -fsS --max-time 5 http://127.0.0.1:3101/api/health; then
+            docker logs fair-bi-ci
+            exit 1
+          fi
