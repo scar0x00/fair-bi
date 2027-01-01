@@ -586,8 +586,10 @@ export class FairBIDatabase {
         last_status VARCHAR DEFAULT 'idle',
         last_checked_at VARCHAR,
         last_triggered_at VARCHAR,
-        created_at VARCHAR NOT NULL
+        created_at VARCHAR NOT NULL,
+        revision BIGINT DEFAULT 1
       );
+      ALTER TABLE _bi_alerts ADD COLUMN IF NOT EXISTS revision BIGINT DEFAULT 1;
 
       CREATE TABLE IF NOT EXISTS _bi_mcp_logs (
         id VARCHAR PRIMARY KEY,
@@ -634,6 +636,7 @@ export class FairBIDatabase {
       "UPDATE _bi_reports SET instance_id = uuid()::VARCHAR WHERE instance_id IS NULL OR regexp_full_match(instance_id, ?)",
       [BLANK_REPORT_INSTANCE_PATTERN]
     );
+    await conn.run("UPDATE _bi_alerts SET revision = 1 WHERE revision IS NULL");
   }
 
   async persistRowsToTable(

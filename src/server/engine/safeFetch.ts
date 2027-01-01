@@ -1,5 +1,5 @@
 import { lookup } from "node:dns/promises";
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import ipaddr from "ipaddr.js";
@@ -77,10 +77,11 @@ export function publicAddress(address: string): boolean {
 }
 
 async function resolveAddresses(host: string, signal: AbortSignal) {
+  if (signal.aborted) throw new HttpError(502, "Outbound request aborted.");
   const family = isIP(host);
   if (family) return [{ address: host, family }];
   return new Promise<{ address: string; family: number }[]>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
+    const onAbort = () => reject(new HttpError(502, "Outbound request aborted."));
     if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     lookup(host, { all: true }).then(resolve, () => reject(new HttpError(502, "Outbound host could not be resolved."))).finally(() => signal.removeEventListener("abort", onAbort));
@@ -107,13 +108,47 @@ export async function safeFetch(
 ): Promise<Response> {
   const url = outboundUrl(value);
   const trustedPrivate = originList(process.env.FAIR_BI_OUTBOUND_PRIVATE_ORIGINS).has(url.origin);
+  if (init.signal?.aborted) {
+    throw new HttpError(502, "Outbound request aborted.");
+  }
   const timeout = AbortSignal.timeout(8_000);
   const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   const target = await checkedAddress(url.hostname, trustedPrivate, signal, url.protocol === "http:");
+  if (signal.aborted) {
+    throw new HttpError(502, "Outbound request aborted.");
+  }
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let activeRes: IncomingMessage | null = null;
+    let req: ClientRequest | null = null;
+
+    const finishResolve = (response: Response) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(response);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      reject(err);
+    };
+    const onAbort = () => {
+      activeRes?.destroy();
+      req?.destroy();
+      finishReject(new HttpError(502, "Outbound request aborted."));
+    };
+
+    if (signal.aborted) {
+      finishReject(new HttpError(502, "Outbound request aborted."));
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+
     const request = url.protocol === "https:" ? httpsRequest : httpRequest;
-    const req = request(url, {
+    req = request(url, {
       method: init.method ?? "GET",
       headers: init.headers,
       signal,
@@ -126,9 +161,15 @@ export async function safeFetch(
         else callback(null, target.address, target.family);
       },
     }, (res) => {
+      activeRes = res;
+      if (signal.aborted) {
+        res.destroy();
+        finishReject(new HttpError(502, "Outbound request aborted."));
+        return;
+      }
       if (res.statusCode === undefined || (res.statusCode >= 300 && res.statusCode < 400)) {
         res.destroy();
-        reject(new HttpError(400, "Outbound redirects are blocked."));
+        finishReject(new HttpError(400, "Outbound redirects are blocked."));
         return;
       }
       let size = 0;
@@ -136,19 +177,24 @@ export async function safeFetch(
       res.on("data", (chunk: Buffer) => {
         size += chunk.byteLength;
         if (size > maxBytes) {
-          reject(new HttpError(413, "Outbound response exceeds the size limit."));
+          finishReject(new HttpError(413, "Outbound response exceeds the size limit."));
           res.destroy();
           return;
         }
         chunks.push(chunk);
       });
-      res.on("error", () => reject(new HttpError(502, "Outbound request failed.")));
+      res.on("error", () => finishReject(new HttpError(502, signal.aborted ? "Outbound request aborted." : "Outbound request failed.")));
+      res.on("close", () => {
+        if (!res.complete) {
+          finishReject(new HttpError(502, signal.aborted ? "Outbound request aborted." : "Outbound request failed."));
+        }
+      });
       res.on("end", () => {
         const body = res.statusCode === 204 || res.statusCode === 205 ? null : Buffer.concat(chunks);
-        resolve(new Response(body, { status: res.statusCode, headers: { "content-type": String(res.headers["content-type"] ?? "") } }));
+        finishResolve(new Response(body, { status: res.statusCode, headers: { "content-type": String(res.headers["content-type"] ?? "") } }));
       });
     });
-    req.on("error", () => reject(new HttpError(502, "Outbound request failed.")));
+    req.on("error", () => finishReject(new HttpError(502, signal.aborted ? "Outbound request aborted." : "Outbound request failed.")));
     req.end(init.body);
   });
 }
