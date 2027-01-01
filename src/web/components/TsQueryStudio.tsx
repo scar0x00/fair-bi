@@ -23,8 +23,12 @@ import {
   buildQueryPayload,
   createDraftFromQuery,
   getVisibleQueries,
+  isDraftSyncedWithQuery,
+  pruneDeletedIds,
+  prunePendingQueries,
   resolveActiveDraft,
   resolveActiveQuery,
+  shouldSyncExternalEditorCode,
   type QueryDraft,
 } from "./tsQueryStudioState";
 
@@ -99,7 +103,7 @@ export default async function query(ctx: QueryContext) {
 
 export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: TsQueryStudioProps) {
   const [selectedId, setSelectedId] = useState<string>("");
-  const [pendingQuery, setPendingQuery] = useState<TsQuery | null>(null);
+  const [pendingQueries, setPendingQueries] = useState<TsQuery[]>([]);
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const [draft, setDraft] = useState<QueryDraft | null>(null);
   const [showParams, setShowParams] = useState(false);
@@ -111,14 +115,18 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
   const editorHostRef = useRef<HTMLDivElement | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
   const editorQueryIdRef = useRef<string | null>(null);
+  const runningRef = useRef(false);
+  const runSeqRef = useRef(0);
   const runRef = useRef<() => void>(() => {});
 
-  const visibleQueries = getVisibleQueries(queries, pendingQuery, deletedIds);
+  const visibleQueries = getVisibleQueries(queries, pendingQueries, deletedIds);
   const activeQuery = resolveActiveQuery(visibleQueries, selectedId);
   const activeQueryId = activeQuery?.id ?? null;
   const hasActiveQuery = activeQuery !== null;
   const currentDraft = resolveActiveDraft(activeQuery, draft);
 
+  const visibleQueriesRef = useRef<TsQuery[]>(visibleQueries);
+  visibleQueriesRef.current = visibleQueries;
   const activeQueryRef = useRef<TsQuery | null>(activeQuery);
   activeQueryRef.current = activeQuery;
   const draftRef = useRef<QueryDraft | null>(draft);
@@ -163,18 +171,21 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
       ],
     });
 
-  // Prune optimistic create/delete state once parent `queries` catches up.
+  // Prune optimistic create/delete state only when parent `queries` actually refreshes.
   useEffect(() => {
-    if (pendingQuery && queries.some((q) => q.id === pendingQuery.id)) {
-      setPendingQuery(null);
-    }
-    setDeletedIds((prev) => {
-      if (prev.length === 0) return prev;
-      const queryIds = new Set(queries.map((q) => q.id));
-      const next = prev.filter((id) => queryIds.has(id));
+    setPendingQueries((prev) => {
+      const next = prunePendingQueries(prev, queries);
       return next.length === prev.length ? prev : next;
     });
-  }, [queries, pendingQuery]);
+    setDeletedIds((prev) => {
+      const next = pruneDeletedIds(prev, queries);
+      return next.length === prev.length ? prev : next;
+    });
+    const current = activeQueryRef.current;
+    if (draftRef.current && current && isDraftSyncedWithQuery(draftRef.current, current)) {
+      setDraft(null);
+    }
+  }, [queries]);
 
   // Mount a single CodeMirror EditorView whenever the editor pane is present.
   useEffect(() => {
@@ -219,6 +230,8 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
       const nextDoc =
         draftRef.current?.queryId === activeQueryId ? draftRef.current.code : currentQuery.code;
       view.setState(createEditorState(activeQueryId, nextDoc));
+      view.scrollDOM.scrollTop = 0;
+      view.scrollDOM.scrollLeft = 0;
       editorQueryIdRef.current = activeQueryId;
     }
 
@@ -237,6 +250,19 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
     };
   }, [activeQueryId]);
 
+  // Keep CodeMirror synchronized if activeQuery.code changes externally while there is no unsaved draft.
+  useEffect(() => {
+    const view = editorViewRef.current;
+    const editorDoc = view ? view.state.doc.toString() : null;
+    if (
+      activeQuery &&
+      view &&
+      shouldSyncExternalEditorCode(activeQuery, draft, editorDoc, editorQueryIdRef.current)
+    ) {
+      view.setState(createEditorState(activeQuery.id, activeQuery.code));
+    }
+  }, [activeQuery?.id, activeQuery?.code, draft]);
+
   const updateDraftField = (patch: Partial<Omit<QueryDraft, "queryId">>) => {
     if (!activeQuery) return;
     setDraft((prev) => {
@@ -252,27 +278,37 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
   };
 
   const handleRun = async () => {
-    if (!activeQuery) return;
-    const runTargetId = activeQuery.id;
+    const targetQuery = activeQueryRef.current;
+    if (!targetQuery || runningRef.current) return;
+    const runTargetId = targetQuery.id;
     const payload = buildQueryPayload(
-      activeQuery,
-      draft,
+      targetQuery,
+      draftRef.current,
       editorViewRef.current ? editorViewRef.current.state.doc.toString() : null,
       editorQueryIdRef.current
     );
+    runningRef.current = true;
     setRunning(true);
+    const runSeq = ++runSeqRef.current;
     try {
       const res = await api.runQuery(runTargetId, {
         ...payload,
         persist: true,
       });
-      if (activeQueryRef.current?.id === runTargetId) {
+      setPendingQueries((prev) =>
+        prev.map((q) => (q.id === runTargetId ? { ...q, ...payload } : q))
+      );
+      if (activeQueryRef.current?.id === runTargetId && runSeqRef.current === runSeq) {
         setResult(res);
         setBottomTab(res.status === "error" ? "logs" : "preview");
       }
-      const historyRes = await api.getQueryRuns(runTargetId);
-      if (activeQueryRef.current?.id === runTargetId) {
-        setRuns(historyRes.runs);
+      try {
+        const historyRes = await api.getQueryRuns(runTargetId);
+        if (activeQueryRef.current?.id === runTargetId && runSeqRef.current === runSeq) {
+          setRuns(historyRes.runs);
+        }
+      } catch {
+        // Ignore history refresh failure so run result & notification still complete.
       }
       onDataChanged();
       if (res.status === "success") {
@@ -283,6 +319,7 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Run failed");
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   };
@@ -291,42 +328,58 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
   };
 
   const handleSave = async () => {
-    if (!activeQuery) return;
+    const targetQuery = activeQueryRef.current;
+    if (!targetQuery) return;
     const payload = buildQueryPayload(
-      activeQuery,
-      draft,
+      targetQuery,
+      draftRef.current,
       editorViewRef.current ? editorViewRef.current.state.doc.toString() : null,
       editorQueryIdRef.current
     );
-    await api.updateQuery(activeQuery.id, payload);
-    onDataChanged();
-    onNotify("Saved TypeScript query");
+    try {
+      await api.updateQuery(targetQuery.id, payload);
+      setPendingQueries((prev) =>
+        prev.map((q) => (q.id === targetQuery.id ? { ...q, ...payload } : q))
+      );
+      onDataChanged();
+      onNotify("Saved TypeScript query");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Save failed");
+    }
   };
 
   const handleCreateQuery = async (template?: (typeof QUERY_TEMPLATES)[number]) => {
-    const { query } = await api.createQuery(
-      template ?? {
-        name: `Query ${visibleQueries.length + 1}`,
-        targetTable: `custom_query_${visibleQueries.length + 1}`,
-      }
-    );
-    setPendingQuery(query);
-    setDraft(null);
-    setSelectedId(query.id);
-    onDataChanged();
+    try {
+      const { query } = await api.createQuery(
+        template ?? {
+          name: `Query ${visibleQueriesRef.current.length + 1}`,
+          targetTable: `custom_query_${visibleQueriesRef.current.length + 1}`,
+        }
+      );
+      setPendingQueries((prev) => (prev.some((q) => q.id === query.id) ? prev : [...prev, query]));
+      setDraft(null);
+      setSelectedId(query.id);
+      onDataChanged();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to create query");
+    }
   };
 
   const handleDeleteQuery = async (id: string) => {
-    await api.deleteQuery(id);
-    setPendingQuery((prev) => (prev?.id === id ? null : prev));
-    setDeletedIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
-    if (activeQueryId === id) {
-      const next = visibleQueries.find((q) => q.id !== id);
-      setDraft(null);
-      setSelectedId(next?.id ?? "");
+    try {
+      await api.deleteQuery(id);
+      setPendingQueries((prev) => prev.filter((q) => q.id !== id));
+      setDeletedIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+      if (activeQueryRef.current?.id === id) {
+        const next = visibleQueriesRef.current.find((q) => q.id !== id);
+        setDraft(null);
+        setSelectedId(next?.id ?? "");
+      }
+      onDataChanged();
+      onNotify("Deleted query");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to delete query");
     }
-    onDataChanged();
-    onNotify("Deleted query");
   };
 
   return (

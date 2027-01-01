@@ -3,9 +3,13 @@ import type { TsQuery } from "@shared/types";
 import {
   buildQueryPayload,
   getVisibleQueries,
+  isDraftSyncedWithQuery,
+  pruneDeletedIds,
+  prunePendingQueries,
   resolveActiveDraft,
   resolveActiveQuery,
   resolveQueryCode,
+  shouldSyncExternalEditorCode,
   type QueryDraft,
 } from "./tsQueryStudioState";
 
@@ -103,16 +107,22 @@ describe("TsQueryStudio state synchronization (issue #18)", () => {
     expect(payload.targetTable).toBe("sales_enriched");
   });
 
-  test("exposes a newly created starter template query immediately before parent queries refresh", () => {
+  test("exposes newly created starter template queries immediately before parent queries refresh", () => {
     const templateQuery = makeQuery({
       id: "qTpl",
       name: "Regional Segment Summary",
       targetTable: "regional_segment_summary",
       code: "export default async function query() { return [{ ok: true }]; }",
     });
+    const secondTemplate = makeQuery({
+      id: "qTpl2",
+      name: "Rolling 3-Month Moving Avg",
+      targetTable: "rolling_revenue_3m",
+      code: "export default async function query() { return [{ ok: 2 }]; }",
+    });
 
-    const visible = getVisibleQueries([qA, qB], templateQuery, []);
-    expect(visible.map((q) => q.id)).toEqual(["qA", "qB", "qTpl"]);
+    const visible = getVisibleQueries([qA, qB], [templateQuery, secondTemplate], []);
+    expect(visible.map((q) => q.id)).toEqual(["qA", "qB", "qTpl", "qTpl2"]);
 
     const active = resolveActiveQuery(visible, "qTpl")!;
     expect(active.id).toBe("qTpl");
@@ -123,23 +133,34 @@ describe("TsQueryStudio state synchronization (issue #18)", () => {
       paramsJson: "{}",
     });
 
-    // No duplicate when parent list catches up
-    const deduped = getVisibleQueries([qA, qB, templateQuery], templateQuery, []);
-    expect(deduped.map((q) => q.id)).toEqual(["qA", "qB", "qTpl"]);
+    // No duplicate when parent list catches up partially or fully
+    const deduped = getVisibleQueries([qA, qB, templateQuery], [templateQuery, secondTemplate], []);
+    expect(deduped.map((q) => q.id)).toEqual(["qA", "qB", "qTpl", "qTpl2"]);
+    expect(prunePendingQueries([templateQuery, secondTemplate], [qA, qB, templateQuery]).map((q) => q.id)).toEqual([
+      "qTpl2",
+    ]);
   });
 
-  test("handles deleting active query, non-active query, and last remaining query", () => {
+  test("handles deleting active query, non-active query, pending query, and last remaining query", () => {
     // Deleting active query qA falls back to qB even before parent list refreshes
-    const afterDeleteA = getVisibleQueries([qA, qB, qC], null, ["qA"]);
+    const afterDeleteA = getVisibleQueries([qA, qB, qC], [], ["qA"]);
     expect(afterDeleteA.map((q) => q.id)).toEqual(["qB", "qC"]);
     expect(resolveActiveQuery(afterDeleteA, "qA")?.id).toBe("qB");
 
     // Deleting non-active query qB preserves active query qA
-    const afterDeleteB = getVisibleQueries([qA, qB, qC], null, ["qB"]);
+    const afterDeleteB = getVisibleQueries([qA, qB, qC], [], ["qB"]);
     expect(resolveActiveQuery(afterDeleteB, "qA")?.id).toBe("qA");
 
+    // Deleting a freshly created query before stale parent refresh arrives keeps it hidden until next clean refresh
+    const fresh = makeQuery({ id: "qFresh" });
+    const deletedIds = ["qFresh"];
+    const staleParentRefresh = [qA, qB, fresh];
+    expect(getVisibleQueries(staleParentRefresh, [], deletedIds).map((q) => q.id)).toEqual(["qA", "qB"]);
+    expect(pruneDeletedIds(deletedIds, staleParentRefresh)).toEqual(["qFresh"]);
+    expect(pruneDeletedIds(deletedIds, [qA, qB])).toEqual([]);
+
     // Deleting the last query returns null active query
-    const afterDeleteLast = getVisibleQueries([qA], null, ["qA"]);
+    const afterDeleteLast = getVisibleQueries([qA], [], ["qA"]);
     expect(afterDeleteLast).toEqual([]);
     expect(resolveActiveQuery(afterDeleteLast, "qA")).toBeNull();
   });
@@ -147,5 +168,34 @@ describe("TsQueryStudio state synchronization (issue #18)", () => {
   test("falls back to first available query if selectedId disappears externally", () => {
     const active = resolveActiveQuery([qB, qC], "qA");
     expect(active?.id).toBe("qB");
+  });
+
+  test("reconciles saved drafts and syncs external activeQuery.code updates only when clean", () => {
+    const updatedQA = makeQuery({
+      ...qA,
+      code: "export default async function query() { return [{ version: 2 }]; }",
+    });
+    const savedDraft: QueryDraft = {
+      queryId: "qA",
+      name: updatedQA.name,
+      targetTable: updatedQA.targetTable,
+      code: updatedQA.code,
+      paramsJson: updatedQA.paramsJson,
+    };
+
+    expect(isDraftSyncedWithQuery(savedDraft, updatedQA)).toBe(true);
+    expect(isDraftSyncedWithQuery({ ...savedDraft, code: "/* unsaved */" }, updatedQA)).toBe(false);
+    expect(isDraftSyncedWithQuery(savedDraft, qB)).toBe(false);
+
+    // Clean editor (draft === null) should sync when external code updates for the active query
+    expect(shouldSyncExternalEditorCode(updatedQA, null, qA.code, "qA")).toBe(true);
+    // Already matching code does not trigger redundant setState
+    expect(shouldSyncExternalEditorCode(updatedQA, null, updatedQA.code, "qA")).toBe(false);
+    // Unsaved draft protects local edits from external overwrite
+    expect(shouldSyncExternalEditorCode(updatedQA, { ...savedDraft, code: "/* local */" }, "/* local */", "qA")).toBe(
+      false
+    );
+    // Mismatched editorQueryId is handled by the query-switch effect instead
+    expect(shouldSyncExternalEditorCode(updatedQA, null, qB.code, "qB")).toBe(false);
   });
 });
