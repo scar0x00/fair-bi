@@ -6,7 +6,8 @@ import path from "node:path";
 const FONT_ASSET_PATTERN = /\.(?:woff2?|ttf|otf|eot)$/i;
 
 export function shouldInlineAsset(filePath: string): boolean | undefined {
-  return FONT_ASSET_PATTERN.test(filePath) ? false : undefined;
+  const cleanPath = filePath.replace(/[?#].*$/, "");
+  return FONT_ASSET_PATTERN.test(cleanPath) ? false : undefined;
 }
 
 export default defineConfig({
