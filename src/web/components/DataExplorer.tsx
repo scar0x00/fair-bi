@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type { ColumnProfile, ConnectorType, DataConnector, DatasetTable, TableColumn } from "@shared/types";
 import { api } from "@web/lib/api";
+import { errorMessage } from "@web/lib/errors";
 
 interface DataExplorerProps {
   datasets: DatasetTable[];
@@ -84,6 +85,7 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
   const [conSecretKey, setConSecretKey] = useState("");
   const [conJsonPath, setConJsonPath] = useState("");
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [creatingConnector, setCreatingConnector] = useState(false);
 
   const pageSize = 50;
 
@@ -189,14 +191,15 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
       setImportContent("");
       onNotify(`Imported ${res.rowCount} rows into DuckDB table "${res.tableName}"`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Import failed");
+      onNotify(errorMessage(err, "Import failed"));
     } finally {
       setImporting(false);
     }
   };
 
   const handleCreateConnector = async () => {
-    if (!conName.trim()) return;
+    if (creatingConnector || !conName.trim()) return;
+    setCreatingConnector(true);
     const config: Record<string, unknown> = {};
     if (conType === "postgres" || conType === "mysql") {
       config.connectionString = conUrl;
@@ -212,17 +215,27 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
       if (conType === "http_json" && conJsonPath) config.jsonPath = conJsonPath;
     }
 
-    await api.createConnector({
-      name: conName.trim(),
-      type: conType,
-      targetTable: conTarget.trim() || conName.trim(),
-      config,
-    });
-    setConName("");
-    setConTarget("");
-    setConUrl("");
-    await loadConnectors();
-    onNotify("External connector saved");
+    try {
+      await api.createConnector({
+        name: conName.trim(),
+        type: conType,
+        targetTable: conTarget.trim() || conName.trim(),
+        config,
+      });
+      setConName("");
+      setConTarget("");
+      setConUrl("");
+      try {
+        await loadConnectors();
+      } catch {
+        // The connector was saved; a list refresh failure should not imply saving failed.
+      }
+      onNotify("External connector saved");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to save connector"));
+    } finally {
+      setCreatingConnector(false);
+    }
   };
 
   const handleSyncConnector = async (id: string) => {
@@ -233,10 +246,30 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
       onDataChanged();
       onNotify(`Synced ${res.rowCount} rows into DuckDB table "${res.connector.targetTable}" in ${res.durationMs} ms`);
     } catch (err) {
-      await loadConnectors();
-      onNotify(err instanceof Error ? err.message : "Connector sync failed");
+      await loadConnectors().catch(() => {});
+      onNotify(errorMessage(err, "Connector sync failed"));
     } finally {
       setSyncingId(null);
+    }
+  };
+
+  const handleDeleteConnector = async (id: string) => {
+    try {
+      await api.deleteConnector(id);
+      await loadConnectors();
+      onNotify("Deleted connector");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to delete connector"));
+    }
+  };
+
+  const handleDeleteDataset = async (name: string) => {
+    try {
+      await api.deleteDataset(name);
+      onDataChanged();
+      onNotify(`Dropped DuckDB table "${name}"`);
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to drop table"));
     }
   };
 
@@ -408,10 +441,11 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
 
                 <button
                   type="button"
+                  disabled={creatingConnector}
                   onClick={handleCreateConnector}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-full bg-[#111813] py-2 font-semibold text-white hover:bg-[#163300]"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-full bg-[#111813] py-2 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
                 >
-                  <Plus className="h-4 w-4" /> Save Connector
+                  <Plus className="h-4 w-4" /> {creatingConnector ? "Saving..." : "Save Connector"}
                 </button>
               </div>
             </div>
@@ -463,11 +497,7 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await api.deleteConnector(c.id);
-                            await loadConnectors();
-                            onNotify("Deleted connector");
-                          }}
+                          onClick={() => handleDeleteConnector(c.id)}
                           className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] bg-white text-[#69756C] hover:text-[#B42318]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -547,11 +577,9 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                       <button
                         type="button"
                         title="Drop table"
-                        onClick={async (e) => {
+                        onClick={(e) => {
                           e.stopPropagation();
-                          await api.deleteDataset(ds.name);
-                          onDataChanged();
-                          onNotify(`Dropped DuckDB table "${ds.name}"`);
+                          void handleDeleteDataset(ds.name);
                         }}
                         className="opacity-0 group-hover:opacity-100 hover:text-[#F04438]"
                       >
