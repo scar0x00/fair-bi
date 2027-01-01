@@ -68,8 +68,19 @@ export function seriesDisplayLabel(
   return humanizeFieldLabel(yf.field);
 }
 
-function seriesFormat(visual: VisualConfig, idx: number): NumberFormat {
-  return visual.yFields[idx]?.format ?? visual.numberFormat ?? "number";
+function seriesFormat(
+  visual: VisualConfig,
+  idx: number,
+  measures: readonly Measure[] = []
+): NumberFormat {
+  const yf = visual.yFields[idx];
+  if (yf?.format) return yf.format;
+  if (visual.numberFormat) return visual.numberFormat;
+  if (yf?.agg === "measure") {
+    const measure = measures.find((item) => item.id === yf.field || item.name === yf.field);
+    if (measure?.format) return measure.format;
+  }
+  return "number";
 }
 
 function inferTableColumnFormat(columnName: string): NumberFormat | undefined {
@@ -110,16 +121,21 @@ function collectPresentKeys(
 }
 
 function dedupeColumnLabels(drafts: DraftColumn[]): VisualTableColumn[] {
+  const bases = drafts.map((draft) => draft.label.trim() || draft.key || "Column");
+  const reserved = new Set(bases.map((base) => base.toLowerCase()));
   const used = new Set<string>();
-  return drafts.map(({ label, ...rest }) => {
-    const base = label.trim() || rest.key || "Column";
+  return drafts.map((draft, index) => {
+    const base = bases[index];
     let resolved = base;
-    let suffix = 2;
-    while (used.has(resolved)) {
-      resolved = `${base} (${suffix})`;
-      suffix += 1;
+    if (used.has(resolved.toLowerCase())) {
+      let suffix = 2;
+      do {
+        resolved = `${base} (${suffix})`;
+        suffix += 1;
+      } while (used.has(resolved.toLowerCase()) || reserved.has(resolved.toLowerCase()));
     }
-    used.add(resolved);
+    used.add(resolved.toLowerCase());
+    const { label: _label, ...rest } = draft;
     return { ...rest, label: resolved };
   });
 }
@@ -157,18 +173,27 @@ export function buildVisualTablePresentation(
   const isEmpty = rows.length === 0;
   const drafts: DraftColumn[] = [];
 
+  const hasIndexedY = presentKeys.some((key) => /^y_\d+$/.test(key));
+  const isScatterResult =
+    visual.type === "scatter" &&
+    (presentSet.has("y") || (!hasIndexedY && Boolean(visual.xField) && visual.yFields.length >= 1));
+
   if (visual.type === "table") {
     // Table visuals already return real DuckDB column names.
     for (const key of presentKeys) {
-      const format = inferTableColumnFormat(key);
+      const hasNumericRow = rows.some((row) => row && typeof row[key] === "number");
+      const hasNonNullRow = rows.some(
+        (row) => row && row[key] !== null && row[key] !== undefined && row[key] !== ""
+      );
+      const format = hasNumericRow || !hasNonNullRow ? inferTableColumnFormat(key) : undefined;
       drafts.push({
         key,
         label: key,
         format,
-        kind: inferColumnKind(key, format, rows),
+        kind: hasNumericRow || (!hasNonNullRow && format) ? "measure" : "dimension",
       });
     }
-  } else if (visual.type === "scatter") {
+  } else if (isScatterResult) {
     const handled = new Set<string>();
 
     if (presentSet.has("x") || (isEmpty && visual.xField)) {
@@ -183,7 +208,7 @@ export function buildVisualTablePresentation(
       drafts.push({
         key: "y",
         label: seriesDisplayLabel(visual, 0, measures),
-        format: seriesFormat(visual, 0),
+        format: seriesFormat(visual, 0, measures),
         kind: "measure",
       });
       handled.add("y");
@@ -246,7 +271,7 @@ export function buildVisualTablePresentation(
       drafts.push({
         key,
         label: seriesDisplayLabel(visual, idx, measures),
-        format: seriesFormat(visual, idx),
+        format: seriesFormat(visual, idx, measures),
         kind: "measure",
       });
       handled.add(key);

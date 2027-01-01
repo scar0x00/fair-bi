@@ -172,6 +172,21 @@ describe("buildVisualTablePresentation (issue #23)", () => {
     expect(csvStringify(presentation.csvRows).split("\r\n")[0]).toBe(
       "month,Revenue,Revenue (2),Revenue (3)"
     );
+
+    const colliding = buildVisualTablePresentation(
+      makeVisual({
+        yFields: [
+          { field: "revenue", agg: "sum", label: "Revenue", format: "currency" },
+          { field: "profit", agg: "sum", label: "revenue", format: "currency" },
+          { field: "orders", agg: "count", label: "Revenue (2)", format: "integer" },
+        ],
+      }),
+      {
+        columns: ["x", "y_0", "y_1", "y_2"],
+        rows: [{ x: "2026-01", y_0: 100, y_1: 20, y_2: 3 }],
+      }
+    );
+    expect(colliding.headers).toEqual(["month", "Revenue", "revenue (3)", "Revenue (2)"]);
   });
 
   test("uses legendField header for legend-split (series column) results", () => {
@@ -236,6 +251,19 @@ describe("buildVisualTablePresentation (issue #23)", () => {
       margin_pct: 42.3,
       units: 7,
     });
+
+    const stringCodeTable = buildVisualTablePresentation(visual, {
+      columns: ["revenue_tier", "discount_rate_code"],
+      rows: [{ revenue_tier: "2026", discount_rate_code: "1" }],
+    });
+    expect(stringCodeTable.columns).toEqual([
+      { key: "revenue_tier", label: "revenue_tier", format: undefined, kind: "dimension" },
+      { key: "discount_rate_code", label: "discount_rate_code", format: undefined, kind: "dimension" },
+    ]);
+    expect(stringCodeTable.formattedRows[0]).toEqual({
+      revenue_tier: "2026",
+      discount_rate_code: "1",
+    });
   });
 
   test("maps scatter x/y/size/series columns to configured field names", () => {
@@ -269,6 +297,30 @@ describe("buildVisualTablePresentation (issue #23)", () => {
       clicks: 42,
       region: "EMEA",
     });
+
+    // When scatter lacks xField or yFields, visualQueryEngine falls back to standard y_0 aggregation.
+    const fallbackNoX = buildVisualTablePresentation(
+      makeVisual({
+        type: "scatter",
+        xField: undefined,
+        yFields: [{ field: "revenue", agg: "sum", label: "Revenue", format: "currency" }],
+      }),
+      { columns: ["y_0"], rows: [{ y_0: 4200 }] }
+    );
+    expect(fallbackNoX.headers).toEqual(["Revenue"]);
+    expect(fallbackNoX.formattedRows).toEqual([{ y_0: "$4,200.00" }]);
+    expect(fallbackNoX.csvRows).toEqual([{ Revenue: 4200 }]);
+
+    const fallbackNoY = buildVisualTablePresentation(
+      makeVisual({
+        type: "scatter",
+        xField: "region",
+        yFields: [],
+      }),
+      { columns: ["x", "y_0"], rows: [{ x: "EMEA", y_0: 12 }] }
+    );
+    expect(fallbackNoY.headers).toEqual(["region", "Count"]);
+    expect(fallbackNoY.csvRows).toEqual([{ region: "EMEA", Count: 12 }]);
   });
 
   test("handles kpi and gauge scalar visuals", () => {
@@ -352,8 +404,32 @@ describe("buildVisualTablePresentation (issue #23)", () => {
     expect(csvCell("-5")).toBe("'-5");
     expect(csvCell("+SUM(A1)")).toBe("'+SUM(A1)");
     expect(csvCell("@cmd")).toBe("'@cmd");
+    expect(csvCell(" =SUM(A1)")).toBe("' =SUM(A1)");
+    expect(csvCell("  +cmd|' /C calc'!A0")).toBe("'  +cmd|' /C calc'!A0");
+    expect(csvCell("\t=1+1")).toBe("'\t=1+1");
+    expect(csvCell("\n=1+1")).toBe('"\'\n=1+1"');
+    expect(csvCell("\r=1+1")).toBe('"\'\r=1+1"');
     expect(csvCell("plain")).toBe("plain");
     expect(csvCell('say "hi", ok')).toBe('"say ""hi"", ok"');
+  });
+
+  test("falls back to measure format when series and visual formats are omitted", () => {
+    const visual = makeVisual({
+      numberFormat: undefined,
+      yFields: [{ field: "msr_gross_margin_pct", agg: "measure" }],
+    });
+    const presentation = buildVisualTablePresentation(
+      visual,
+      { columns: ["x", "y_0"], rows: [{ x: "2026-01", y_0: 42.3 }] },
+      [grossMarginMeasure]
+    );
+    expect(presentation.columns[1]).toEqual({
+      key: "y_0",
+      label: "Gross Margin %",
+      format: "percent",
+      kind: "measure",
+    });
+    expect(presentation.formattedRows[0].y_0).toBe("42.3%");
   });
 
   test("retains unexpected extra columns instead of dropping data", () => {
