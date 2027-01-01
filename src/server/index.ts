@@ -133,7 +133,7 @@ export async function createFairBIServer(options?: {
     return json({ error: "Internal server error.", requestId }, 500);
   }
 
-  async function handleApi(req: Request, url: URL, principal: Principal | null): Promise<Response> {
+  async function handleApi(req: Request, url: URL, principal: Principal | null, address: string): Promise<Response> {
     const pathname = url.pathname;
     try {
       // --- Health ---
@@ -154,7 +154,7 @@ export async function createFairBIServer(options?: {
       if (pathname === "/api/mcp/info" && req.method === "GET") {
         const logs = await listMcpAuditLogs(db, 40);
         return json({
-          endpoint: `${url.origin}/mcp`,
+          endpoint: `${access.publicOrigin(req, url, address)}/mcp`,
           transport: "Streamable HTTP (Web Standards) + stdio CLI",
           authRequired: !config.localMcp,
           tools: MCP_TOOL_CATALOG,
@@ -1204,7 +1204,7 @@ export async function createFairBIServer(options?: {
             return respond(await handleMcpHttpRequest(req, deps, principal!));
           }
           if (principal && !canUseApi(principal, pathname, req.method)) throw new HttpError(403, "Permission denied.");
-          return respond(await handleApi(req, url, principal));
+          return respond(await handleApi(req, url, principal, address));
         }
         return respond(serveWeb(url));
       } catch (error) {

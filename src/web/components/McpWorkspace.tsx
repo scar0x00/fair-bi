@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import type { McpAuditEntry } from "@shared/types";
 import { api } from "@web/lib/api";
+import { buildMcpHttpConfig } from "./mcpWorkspaceState";
 
 interface McpWorkspaceProps {
   onDataChanged: () => void;
@@ -86,18 +87,7 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
 
   const endpoint = info?.endpoint ?? `${window.location.origin}/mcp`;
 
-  const httpConfigSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        "fair-bi": {
-          type: "streamable-http",
-          url: endpoint,
-        },
-      },
-    },
-    null,
-    2
-  );
+  const httpConfigSnippet = buildMcpHttpConfig(endpoint, Boolean(info?.authRequired));
 
   const stdioConfigSnippet = JSON.stringify(
     {
@@ -286,7 +276,9 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
               {snippetTab === "http" ? httpConfigSnippet : stdioConfigSnippet}
             </pre>
             <p className="mt-2.5 text-[11px] text-[#69756C]">
-              Set <code className="font-mono-code text-[#111813]">FAIR_BI_MCP_TOKEN</code> in Docker to require Bearer auth.
+              {info?.authRequired
+                ? <>Replace <code className="font-mono-code text-[#111813]">{"<FAIR_BI_MCP_TOKEN>"}</code> with your MCP token.</>
+                : <>Set <code className="font-mono-code text-[#111813]">FAIR_BI_MCP_TOKEN</code> in Docker to require Bearer auth.</>}
             </p>
           </div>
         </div>

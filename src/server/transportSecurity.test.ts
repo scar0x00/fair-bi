@@ -237,6 +237,161 @@ describe("Transport security primitives and configuration", () => {
       expect(access.transportAllowed(httpsReq, httpsUrl, "203.0.113.10")).toBe(true);
     });
   });
+
+  test("resolves public origin only from verified transport and configured public origin", () => {
+    const tokens = {
+      FAIR_BI_API_TOKEN: randomToken(),
+      FAIR_BI_MCP_TOKEN: randomToken(),
+      FAIR_BI_EMBED_SECRET: randomToken(),
+      FAIR_BI_DATA_KEY: randomToken(),
+    };
+
+    withEnv({
+      ...tokens,
+      FAIR_BI_PUBLIC_ORIGIN: "https://bi.example.com:8443",
+      FAIR_BI_TRUSTED_PROXIES: "10.0.0.5",
+    }, () => {
+      const access = new AccessControl(securityConfig("0.0.0.0"), {} as never);
+      const proxyUrl = new URL("http://bi.example.com:8443/api/mcp/info");
+      const trustedReq = new Request(proxyUrl, { headers: { "x-forwarded-proto": "https" } });
+      expect(access.publicOrigin(trustedReq, proxyUrl, "10.0.0.5")).toBe("https://bi.example.com:8443");
+
+      const spoofUrl = new URL("http://127.0.0.1:3000/api/mcp/info");
+      const spoofReq = new Request(spoofUrl, { headers: { "x-forwarded-proto": "https" } });
+      expect(access.publicOrigin(spoofReq, spoofUrl, "203.0.113.10")).toBe("http://127.0.0.1:3000");
+
+      const trustedHostReq = new Request(proxyUrl, { headers: { forwarded: "for=203.0.113.5;proto=https" } });
+      expect(access.publicOrigin(trustedHostReq, proxyUrl, "10.0.0.5")).toBe("https://bi.example.com:8443");
+    });
+
+    withEnv({
+      ...tokens,
+      FAIR_BI_PUBLIC_ORIGIN: undefined,
+      FAIR_BI_TRUSTED_PROXIES: undefined,
+    }, () => {
+      const access = new AccessControl(securityConfig("127.0.0.1"), {} as never);
+      const loopbackUrl = new URL("http://127.0.0.1:3000/api/mcp/info");
+      expect(access.publicOrigin(new Request(loopbackUrl), loopbackUrl, "127.0.0.1")).toBe("http://127.0.0.1:3000");
+
+      const httpsUrl = new URL("https://bi.example.com/api/mcp/info");
+      expect(access.publicOrigin(new Request(httpsUrl), httpsUrl, "203.0.113.10")).toBe("https://bi.example.com");
+    });
+
+    withEnv({
+      ...tokens,
+      FAIR_BI_PUBLIC_ORIGIN: undefined,
+      FAIR_BI_TRUSTED_PROXIES: "10.0.0.5",
+    }, () => {
+      const access = new AccessControl(securityConfig("0.0.0.0"), {} as never);
+      const proxyUrl = new URL("http://bi.example.com:8443/api/mcp/info");
+      const trustedReq = new Request(proxyUrl, { headers: { "x-forwarded-proto": "https" } });
+      expect(access.publicOrigin(trustedReq, proxyUrl, "10.0.0.5")).toBe("https://bi.example.com:8443");
+    });
+  });
+});
+
+describe("MCP info endpoint public origin", () => {
+  const baseEnv = {
+    FAIR_BI_API_TOKEN: undefined,
+    FAIR_BI_MCP_TOKEN: undefined,
+    FAIR_BI_EMBED_SECRET: undefined,
+    FAIR_BI_DATA_KEY: undefined,
+    FAIR_BI_ROLE_TOKENS: undefined,
+    FAIR_BI_PUBLIC_ORIGIN: undefined,
+    FAIR_BI_TRUSTED_PROXIES: undefined,
+    FAIR_BI_TLS_CERT_FILE: undefined,
+    FAIR_BI_TLS_KEY_FILE: undefined,
+    FAIR_BI_TLS_CA_FILE: undefined,
+    FAIR_BI_ALLOWED_ORIGINS: undefined,
+  };
+
+  test("reports the loopback HTTP endpoint in open local mode", async () => {
+    await withEnvAsync(baseEnv, async () => {
+      const app = await createFairBIServer({ dbPath: ":memory:", port: 0, seed: false, startScheduler: false });
+      try {
+        const base = `http://127.0.0.1:${app.server.port}`;
+        const res = await fetch(`${base}/api/mcp/info`);
+        expect(res.status).toBe(200);
+        const info = (await res.json()) as { endpoint: string; authRequired: boolean };
+        expect(info.endpoint).toBe(`${base}/mcp`);
+        expect(info.authRequired).toBe(false);
+      } finally {
+        app.stop();
+      }
+    });
+  });
+
+  test("reports FAIR_BI_PUBLIC_ORIGIN behind a trusted TLS reverse proxy without leaking tokens", async () => {
+    const apiToken = randomToken();
+    const mcpToken = randomToken();
+    await withEnvAsync({
+      ...baseEnv,
+      FAIR_BI_API_TOKEN: apiToken,
+      FAIR_BI_MCP_TOKEN: mcpToken,
+      FAIR_BI_EMBED_SECRET: randomToken(),
+      FAIR_BI_DATA_KEY: randomToken(),
+      FAIR_BI_PUBLIC_ORIGIN: "https://bi.example.com:8443",
+      FAIR_BI_TRUSTED_PROXIES: "127.0.0.1,::1",
+    }, async () => {
+      const app = await createFairBIServer({ dbPath: ":memory:", port: 0, seed: false, startScheduler: false });
+      try {
+        const base = `http://127.0.0.1:${app.server.port}`;
+        const proxyHeaders: Record<string, string>[] = [
+          { host: "bi.example.com:8443", "x-forwarded-proto": "https" },
+          { host: "bi.example.com:8443", forwarded: "for=203.0.113.5;proto=https" },
+        ];
+        for (const headers of proxyHeaders) {
+          const res = await fetch(`${base}/api/mcp/info`, {
+            headers: { ...headers, authorization: `Bearer ${apiToken}` },
+          });
+          expect(res.status).toBe(200);
+          const text = await res.text();
+          const info = JSON.parse(text) as { endpoint: string; authRequired: boolean };
+          expect(info.endpoint).toBe("https://bi.example.com:8443/mcp");
+          expect(info.authRequired).toBe(true);
+          expect(text).not.toContain(apiToken);
+          expect(text).not.toContain(mcpToken);
+        }
+      } finally {
+        app.stop();
+      }
+    });
+  });
+
+  test("rejects untrusted spoofed X-Forwarded-Proto without advertising a spoofed origin", async () => {
+    const apiToken = randomToken();
+    await withEnvAsync({
+      ...baseEnv,
+      FAIR_BI_API_TOKEN: apiToken,
+      FAIR_BI_MCP_TOKEN: randomToken(),
+      FAIR_BI_EMBED_SECRET: randomToken(),
+      FAIR_BI_DATA_KEY: randomToken(),
+      FAIR_BI_PUBLIC_ORIGIN: "https://bi.example.com",
+      FAIR_BI_TRUSTED_PROXIES: undefined,
+    }, async () => {
+      const app = await createFairBIServer({ dbPath: ":memory:", port: 0, seed: false, startScheduler: false });
+      try {
+        const base = `http://127.0.0.1:${app.server.port}`;
+        const spoofHeaders: Record<string, string>[] = [
+          { host: "bi.example.com", "x-forwarded-proto": "https" },
+          { "x-forwarded-proto": "https" },
+          { host: "bi.example.com", forwarded: "for=203.0.113.5;proto=https" },
+        ];
+        for (const headers of spoofHeaders) {
+          const res = await fetch(`${base}/api/mcp/info`, {
+            headers: { ...headers, authorization: `Bearer ${apiToken}` },
+          });
+          expect(res.status).toBe(426);
+          const text = await res.text();
+          expect(text).not.toContain("https://bi.example.com");
+          expect(text).not.toContain("/mcp");
+          expect(text).not.toContain(apiToken);
+        }
+      } finally {
+        app.stop();
+      }
+    });
+  });
 });
 
 describe("HTTP transport enforcement (loopback vs remote plaintext and untrusted proxy headers)", () => {
@@ -708,6 +863,15 @@ describe("Direct native TLS termination (FAIR_BI_TLS_CERT_FILE / FAIR_BI_TLS_KEY
 
           // Unauthenticated returns 401 over TLS (not 426)
           expect((await tlsFetch("/api/reports")).status).toBe(401);
+
+          // MCP info advertises the direct native TLS endpoint
+          const mcpInfoRes = await tlsFetch("/api/mcp/info", {
+            headers: { authorization: `Bearer ${apiToken}` },
+          });
+          expect(mcpInfoRes.status).toBe(200);
+          const mcpInfo = (await mcpInfoRes.json()) as { endpoint: string };
+          expect(mcpInfo.endpoint).toBe(`${base}/mcp`);
+          expect(mcpInfo.endpoint).toStartWith("https://");
 
           // Authenticated REST with non-loopback Host header works over native TLS
           const reports = await tlsFetch("/api/reports", {
