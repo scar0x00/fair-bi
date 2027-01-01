@@ -47,6 +47,14 @@ Fair BI enforces HTTPS (`426 Upgrade Required` on plaintext HTTP) for all remote
 
 Use `FAIR_BI_ALLOWED_ORIGINS` for additional browser origins and `FAIR_BI_EMBED_FRAME_ORIGINS` for sites that may frame shared reports. Both accept comma-separated exact origins with no trailing slash. A shared report remains available as a standalone URL.
 
+### Client IP identity and request quotas
+
+Fair BI meters sign-in, unauthenticated API and MCP traffic (including public embeds), and authenticated traffic in three independent quotas. Each has a per-client budget and a higher aggregate ceiling per ingress peer. Authenticated requests are keyed by credential and client IP. Browser sessions share the quota of the credential used to sign in. Each quota holds up to 4,096 active counters. When a table fills, identities that need a new counter receive HTTP `429` until space opens as counters expire. Rate-limit responses include `Retry-After`.
+
+Fair BI uses the socket peer IP by default. For peers in `FAIR_BI_TRUSTED_PROXIES`, it uses a single header selected by `FAIR_BI_CLIENT_IP_HEADER`. The default is `X-Forwarded-For`. Set it to `Forwarded` or `X-Real-IP` if your ingress supplies that header. For address chains, Fair BI walks from right to left and selects the first hop outside the trusted proxy ranges. It uses the peer IP if the selected header is absent, a hop is unusable before a client is found, or every hop is trusted.
+
+Configure the outermost proxy to strip incoming forwarding headers and set the chosen header from its connection peer. Trusted downstream proxies may append their upstream peer to an address chain. If you choose `X-Real-IP`, have the proxy overwrite it with a single verified client address. Limit the trusted ranges to proxies you control. You can also enforce per-client limits at the ingress to protect the shared aggregate quota. See [MDN's guidance on X-Forwarded-For](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For) and [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239#section-8.1).
+
 ## Workspace access and MCP
 
 The workspace token grants full Studio and REST access. REST clients can send it as `Authorization: Bearer <token>`. Browser sign-in exchanges it for an eight-hour HTTP-only session.

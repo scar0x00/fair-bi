@@ -91,6 +91,8 @@ describe("Transport security primitives and configuration", () => {
       "169.254.169.254",
       "fe80::1",
       "::ffff:10.0.0.0/64",
+      "012.0.0.1/32",
+      "fc00::%eth0/7",
       "10.0.0.1/33",
       "not-an-ip",
     ]) {

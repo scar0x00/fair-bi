@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import ipaddr from "ipaddr.js";
 import { z } from "zod";
 import type { RlsRole } from "@shared/types";
@@ -25,20 +26,36 @@ const FORWARDED_HEADERS = [
   "x-forwarded-for",
   "x-forwarded-host",
   "x-forwarded-port",
+  "x-real-ip",
 ] as const;
 
+const clientIpHeaders = ["x-forwarded-for", "forwarded", "x-real-ip"] as const;
+type ClientIpHeader = (typeof clientIpHeaders)[number];
+
+export const MAX_RATE_BUCKETS = 4096; // Per quota policy, including ingress counters.
+
+export const RATE_LIMIT_POLICY = {
+  login: { perClient: 10, ingress: 100, windowMs: 15 * 60_000 },
+  preauthApi: { perClient: 360, ingress: 3600, windowMs: 60_000 },
+  authenticated: { perClient: 360, ingress: 3600, windowMs: 60_000 },
+} as const;
+
+type RateLimitKind = keyof typeof RATE_LIMIT_POLICY;
+type RateBucket = { count: number; expires: number };
+
 function parseNormalizedAddress(value: string): ParsedAddress | null {
-  const raw = value.trim().replace(/^\[|\]$/g, "");
-  if (!raw || raw.includes("%") || !ipaddr.isValid(raw)) return null;
+  if (value.includes("%") || !isIP(value)) return null;
   try {
-    return ipaddr.process(raw);
+    return ipaddr.process(value);
   } catch {
     return null;
   }
 }
 
 export function isLoopbackAddress(address: string): boolean {
-  const parsed = parseNormalizedAddress(address);
+  const value = address.trim();
+  const host = value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+  const parsed = parseNormalizedAddress(host);
   return parsed !== null && parsed.range() === "loopback";
 }
 
@@ -65,6 +82,7 @@ export function parseTrustedProxies(value = ""): TrustedProxyRange[] {
     if (entry.includes("/")) {
       let parsed: [ParsedAddress, number];
       try {
+        if (!parseNormalizedAddress(entry.split("/", 1)[0])) throw new Error("Invalid address");
         parsed = ipaddr.parseCIDR(entry);
       } catch {
         throw new Error("FAIR_BI_TRUSTED_PROXIES must contain valid private or loopback IP addresses or CIDR ranges.");
@@ -91,6 +109,78 @@ export function parseTrustedProxies(value = ""): TrustedProxyRange[] {
     ranges.push([net, prefix]);
   }
   return ranges;
+}
+
+function normalizeAddress(address: string): string | null {
+  const parsed = parseNormalizedAddress(address);
+  return parsed ? parsed.toString() : null;
+}
+
+function isTrustedProxyAddress(address: string, trustedProxies: TrustedProxyRange[]): boolean {
+  if (!trustedProxies.length) return false;
+  const parsed = parseNormalizedAddress(address);
+  if (!parsed) return false;
+  return trustedProxies.some(
+    ([net, prefix]) => parsed.kind() === net.kind() && parsed.match([net, prefix])
+  );
+}
+
+function parseForwardedNode(value: string): string | null {
+  let candidate = value.trim();
+  if (candidate.startsWith('"') && candidate.endsWith('"')) {
+    candidate = candidate.slice(1, -1);
+  }
+  const bracketed = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(candidate);
+  if (bracketed) {
+    const [, host, port] = bracketed;
+    if (isIP(host) !== 6 || (port !== undefined && Number(port) > 65_535)) return null;
+    return normalizeAddress(host);
+  }
+  const ipv4WithPort = /^([\d.]+):(\d{1,5})$/.exec(candidate);
+  if (ipv4WithPort) {
+    const [, host, port] = ipv4WithPort;
+    return Number(port) <= 65_535 && isIP(host) === 4 ? host : null;
+  }
+  return normalizeAddress(candidate);
+}
+
+function forwardedForNode(element: string): string | null {
+  const params = splitUnquoted(element, ";");
+  if (!params) return null;
+  let node: string | null = null;
+  for (const param of params) {
+    const part = param.trim();
+    const pair = /^([!#$%&'*+.^_`|~0-9a-z-]+)\s*=\s*(.+)$/i.exec(part);
+    if (!pair) return null;
+    if (pair[1].toLowerCase() !== "for") continue;
+    if (node !== null) return null;
+    node = pair[2];
+  }
+  return node === null ? null : parseForwardedNode(node);
+}
+
+export function resolveClientAddress(
+  req: Request,
+  peerAddress: string,
+  trustedProxies: TrustedProxyRange[],
+  header: ClientIpHeader = "x-forwarded-for"
+): string {
+  const peer = normalizeAddress(peerAddress);
+  if (!peer) return "unknown";
+  if (!isTrustedProxyAddress(peer, trustedProxies)) return peer;
+
+  const value = req.headers.get(header);
+  if (!value) return peer;
+  const hops = header === "forwarded" ? splitUnquoted(value, ",")
+    : header === "x-forwarded-for" ? value.split(",")
+    : [value];
+  if (!hops) return peer;
+  for (let index = hops.length - 1; index >= 0; index -= 1) {
+    const address = header === "forwarded" ? forwardedForNode(hops[index]) : parseForwardedNode(hops[index]);
+    if (!address) return peer;
+    if (!isTrustedProxyAddress(address, trustedProxies)) return address;
+  }
+  return peer;
 }
 
 function splitUnquoted(input: string, separator: string): string[] | null {
@@ -205,6 +295,7 @@ function parsePublicOrigin(value?: string): URL | null {
 }
 
 export type Principal = { permission: RlsRole["permission"]; role: RlsRole | null };
+export type AuthenticatedRequest = { principal: Principal; identity: string };
 
 const operator: Principal = { permission: "admin", role: null };
 const secretSchema = z.string().min(32).max(512).regex(/^[!-~]+$/);
@@ -215,6 +306,11 @@ export const digest = (token: string) => createHash("sha256").update(token).dige
 export function securityConfig(hostname: string) {
   const publicOriginUrl = parsePublicOrigin(process.env.FAIR_BI_PUBLIC_ORIGIN);
   const trustedProxies = parseTrustedProxies(process.env.FAIR_BI_TRUSTED_PROXIES);
+  const configuredHeader = process.env.FAIR_BI_CLIENT_IP_HEADER?.trim().toLowerCase() || "x-forwarded-for";
+  const clientIpHeader = clientIpHeaders.find((header) => header === configuredHeader);
+  if (!clientIpHeader) {
+    throw new Error("FAIR_BI_CLIENT_IP_HEADER must be X-Forwarded-For, Forwarded, or X-Real-IP.");
+  }
   const requireSecrets = process.env.NODE_ENV === "production" || !isLoopback(hostname) ||
     trustedProxies.length > 0 || publicOriginUrl !== null;
   const secrets = {
@@ -249,39 +345,71 @@ export function securityConfig(hostname: string) {
     publicOrigin: publicOriginUrl?.origin,
     publicOriginUrl,
     trustedProxies,
+    clientIpHeader,
   };
 }
 
 type Config = ReturnType<typeof securityConfig>;
 
 export class AccessControl {
-  private readonly sessions = new Map<string, { roleId: string | null; expires: number }>();
-  private readonly rate = new Map<string, { count: number; expires: number }>();
+  private readonly sessions = new Map<string, { roleId: string | null; identity: string; expires: number }>();
+  private readonly rate = {
+    login: new Map<string, RateBucket>(),
+    preauthApi: new Map<string, RateBucket>(),
+    authenticated: new Map<string, RateBucket>(),
+  };
 
   constructor(readonly config: Config, private security: SecurityEngine) {}
 
-  rateLimit(address: string, login: boolean) {
-    const now = Date.now();
-    const key = `${login ? "login" : "api"}:${address}`;
-    const rate = this.rate.get(key);
-    if (rate && rate.expires > now) {
-      if (++rate.count > (login ? 10 : 360)) throw new HttpError(429, "Too many requests.");
-      return;
+  private rateLimit(req: Request, address: string, kind: RateLimitKind, identity = ""): void {
+    const { trustedProxies, clientIpHeader } = this.config;
+    const client = resolveClientAddress(req, address, trustedProxies, clientIpHeader);
+    const clientKey = `client:${identity}:${client}`;
+    const ingressKey = `ingress:${normalizeAddress(address) ?? "unknown"}`;
+    const policy = RATE_LIMIT_POLICY[kind];
+    const buckets = this.rate[kind];
+    const now = performance.now();
+    // Fixed windows and a monotonic clock keep buckets in expiration order.
+    for (const [key, bucket] of buckets) {
+      if (bucket.expires > now) break;
+      buckets.delete(key);
     }
-    if (this.rate.size >= 4096) {
-      for (const [id, item] of this.rate) if (item.expires <= now) this.rate.delete(id);
-      if (this.rate.size >= 4096) throw new HttpError(429, "Too many requests.");
+
+    const clientBucket = buckets.get(clientKey);
+    const ingressBucket = buckets.get(ingressKey);
+    let retryAt = now;
+    if (clientBucket && clientBucket.count >= policy.perClient) retryAt = clientBucket.expires;
+    if (ingressBucket && ingressBucket.count >= policy.ingress) retryAt = Math.max(retryAt, ingressBucket.expires);
+
+    const missing = Number(!clientBucket) + Number(!ingressBucket);
+    const capacity = MAX_RATE_BUCKETS - buckets.size;
+    if (missing > capacity) {
+      // Preserve active counters when a new identity cannot fit.
+      const oldest = buckets.values();
+      if (missing - capacity === 2) oldest.next();
+      retryAt = Math.max(retryAt, oldest.next().value!.expires);
     }
-    this.rate.set(key, { count: 1, expires: now + (login ? 15 * 60_000 : 60_000) });
+    if (retryAt > now) {
+      throw new HttpError(429, "Too many requests.", { "Retry-After": String(Math.ceil((retryAt - now) / 1000)) });
+    }
+
+    const expires = now + policy.windowMs;
+    if (clientBucket) clientBucket.count += 1;
+    else buckets.set(clientKey, { count: 1, expires });
+    if (ingressBucket) ingressBucket.count += 1;
+    else buckets.set(ingressKey, { count: 1, expires });
+  }
+
+  rateLimitPreAuth(req: Request, address: string, login: boolean): void {
+    this.rateLimit(req, address, login ? "login" : "preauthApi");
+  }
+
+  rateLimitAuthenticated(req: Request, address: string, identity: string): void {
+    this.rateLimit(req, address, "authenticated", identity);
   }
 
   isTrustedProxy(address: string): boolean {
-    if (!this.config.trustedProxies.length) return false;
-    const parsed = parseNormalizedAddress(address);
-    if (!parsed) return false;
-    return this.config.trustedProxies.some(
-      ([net, prefix]) => parsed.kind() === net.kind() && parsed.match([net, prefix])
-    );
+    return isTrustedProxyAddress(address, this.config.trustedProxies);
   }
 
   secure(req: Request, url: URL, address: string): boolean {
@@ -345,31 +473,49 @@ export class AccessControl {
     return role ? { permission: role.permission, role } : null;
   }
 
-  private async bearer(req: Request, mcp = false): Promise<Principal | null> {
+  private async bearer(req: Request, mcp = false): Promise<AuthenticatedRequest | null> {
     const header = req.headers.get("authorization") ?? "";
     const match = /^Bearer ([!-~]{32,512})$/i.exec(header);
     if (!match) return null;
     const hash = digest(match[1]);
     const admin = mcp ? this.config.mcpHash : this.config.apiHash;
-    if (admin && timingSafeEqual(admin, hash)) return operator;
+    if (admin && timingSafeEqual(admin, hash)) return { principal: operator, identity: hash.toString("hex") };
     const roleId = this.config.roleTokens.find((entry) => timingSafeEqual(entry.hash, hash))?.id;
-    return roleId ? this.rolePrincipal(roleId) : null;
+    if (!roleId) return null;
+    const principal = await this.rolePrincipal(roleId);
+    return principal ? { principal, identity: hash.toString("hex") } : null;
   }
 
-  async authenticate(req: Request, url: URL, address: string, mcp = false): Promise<Principal | null> {
+  private sessionKey(req: Request): string | null {
+    const sessionId = new Bun.CookieMap(req.headers.get("cookie") ?? "").get(cookieName);
+    return sessionId ? digest(sessionId).toString("hex") : null;
+  }
+
+  private async authenticateSession(sessionKey: string): Promise<AuthenticatedRequest | null> {
+    const session = this.sessions.get(sessionKey);
+    if (!session || session.expires <= Date.now()) return null;
+    const principal = await this.rolePrincipal(session.roleId);
+    return principal ? { principal, identity: session.identity } : null;
+  }
+
+  async authenticate(req: Request, url: URL, address: string, mcp = false): Promise<AuthenticatedRequest | null> {
     if (req.headers.has("authorization")) return this.bearer(req, mcp);
     if (!mcp) {
-      const sessionId = new Bun.CookieMap(req.headers.get("cookie") ?? "").get(cookieName);
-      const session = sessionId && this.sessions.get(digest(sessionId).toString("hex"));
-      if (session && session.expires > Date.now()) return this.rolePrincipal(session.roleId);
+      const sessionKey = this.sessionKey(req);
+      if (sessionKey) return this.authenticateSession(sessionKey);
     }
     const local = mcp ? this.config.localMcp : this.config.localApi;
-    return local && this.isLoopbackRequest(req, url, address) ? operator : null;
+    return local && this.isLoopbackRequest(req, url, address)
+      ? { principal: operator, identity: "local" }
+      : null;
   }
 
-  logout(req: Request, url: URL, address: string): Response {
-    const cookie = new Bun.CookieMap(req.headers.get("cookie") ?? "").get(cookieName);
-    if (cookie) this.sessions.delete(digest(cookie).toString("hex"));
+  async logout(req: Request, url: URL, address: string): Promise<Response> {
+    const sessionKey = this.sessionKey(req);
+    const authenticated = sessionKey ? await this.authenticateSession(sessionKey) : null;
+    if (authenticated) this.rateLimitAuthenticated(req, address, authenticated.identity);
+    else this.rateLimitPreAuth(req, address, false);
+    if (sessionKey) this.sessions.delete(sessionKey);
     return new Response(null, { status: 204, headers: {
       "set-cookie": `${cookieName}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${this.secure(req, url, address) ? "; Secure" : ""}`,
     } });
@@ -377,14 +523,19 @@ export class AccessControl {
 
   async login(req: Request, url: URL, address: string): Promise<Response> {
     this.requireTransport(req, url, address);
-    const principal = await this.bearer(req);
-    if (!principal) throw new HttpError(401, "Authentication required.");
+    const authenticated = await this.bearer(req);
+    if (!authenticated) throw new HttpError(401, "Authentication required.");
+    const principal = authenticated.principal;
     const secure = this.secure(req, url, address);
     const now = Date.now();
     for (const [key, session] of this.sessions) if (session.expires <= now) this.sessions.delete(key);
     if (this.sessions.size >= 1024) throw new HttpError(429, "Session limit reached.");
     const sessionId = randomBytes(32).toString("base64url");
-    this.sessions.set(digest(sessionId).toString("hex"), { roleId: principal.role?.id ?? null, expires: now + sessionLifetime });
+    this.sessions.set(digest(sessionId).toString("hex"), {
+      roleId: principal.role?.id ?? null,
+      identity: authenticated.identity,
+      expires: now + sessionLifetime,
+    });
     return Response.json({ permission: principal.permission }, { headers: {
       "set-cookie": `${cookieName}=${sessionId}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionLifetime / 1000}${secure ? "; Secure" : ""}`,
     } });
