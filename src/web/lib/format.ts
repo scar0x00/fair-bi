@@ -1,4 +1,4 @@
-import { csvCell } from "@shared/csv";
+import { csvStringify } from "@shared/csv";
 import type { NumberFormat } from "@shared/types";
 
 export function formatValue(val: unknown, format: NumberFormat = "number"): string {
@@ -61,11 +61,7 @@ export function formatAxisNumber(val: number, format: NumberFormat = "number"): 
 
 export function downloadCsv(filename: string, rows: Record<string, unknown>[]): void {
   if (!rows.length) return;
-  const headers = Object.keys(rows[0]);
-  const csv = [
-    headers.map(csvCell).join(","),
-    ...rows.map((row) => headers.map((header) => csvCell(row[header])).join(",")),
-  ].join("\r\n");
+  const csv = csvStringify(rows);
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

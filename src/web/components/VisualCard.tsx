@@ -19,6 +19,7 @@ import type { ActiveFilter, KpiTint, Measure, VisualConfig, VisualQueryResponse 
 import { api } from "@web/lib/api";
 import { buildEChartsOption } from "@web/lib/echartsBuilder";
 import { downloadCsv, formatValue } from "@web/lib/format";
+import { buildVisualTablePresentation } from "@web/lib/visualTable";
 import { EChartCanvas, type EChartCanvasHandle } from "./EChartCanvas";
 
 interface VisualCardProps {
@@ -160,6 +161,11 @@ export function VisualCard({
     if (!data || visual.type === "kpi" || visual.type === "table") return null;
     return buildEChartsOption(visual, data.rows, measures, activeCategorySet);
   }, [data, visual, measures, activeCategorySet]);
+
+  const csvPresentation = useMemo(() => {
+    if (!data || data.rows.length === 0) return null;
+    return buildVisualTablePresentation(visual, data, measures);
+  }, [data, visual, measures]);
 
   const sortedTableRows = useMemo(() => {
     if (!data || visual.type !== "table") return [];
@@ -337,13 +343,13 @@ export function VisualCard({
             </button>
           )}
 
-          {data && data.rows.length > 0 && (
+          {csvPresentation && (
             <button
               type="button"
               title="Export data as CSV"
               onClick={(e) => {
                 e.stopPropagation();
-                downloadCsv(visual.title.toLowerCase().replace(/\s+/g, "_"), data.rows);
+                downloadCsv(visual.title.toLowerCase().replace(/\s+/g, "_"), csvPresentation.csvRows);
               }}
               className="flex h-7 w-7 items-center justify-center rounded-full bg-[#F1F3EE] text-[#515D54] hover:bg-[#E4E8E0] hover:text-[#111813]"
             >
