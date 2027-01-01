@@ -1,5 +1,10 @@
 import crypto from "node:crypto";
-import { FairBIDatabase, escapeSqlLiteral, sanitizeIdentifier } from "../db/duckdb";
+import { z } from "zod";
+import { HttpError } from "../httpError";
+import { aggregate, format, identifier, parseInput, schemas, visualType } from "../schemas";
+import { safeFetch, outboundUrl } from "./safeFetch";
+import { SecretStorage } from "./secretStorage";
+import { FairBIDatabase, sanitizeIdentifier } from "../db/duckdb";
 import { VisualQueryEngine } from "./visualQueryEngine";
 import type {
   AiProviderKind,
@@ -33,36 +38,78 @@ interface StoredAiConfig {
   apiKey: string;
 }
 
+const anthropicReply = z.object({
+  content: z.array(z.object({ type: z.string(), text: z.string().max(8000).optional() })).max(16),
+});
+const llmMessage = z.object({
+  content: z.string().max(16_000).nullable().optional(),
+  tool_calls: z.array(z.object({
+    id: z.string().min(1).max(128),
+    type: z.literal("function"),
+    function: z.object({ name: z.literal("run_sql"), arguments: z.string().max(17_000) }),
+  })).max(4).optional(),
+});
+const openAiReply = z.object({ choices: z.array(z.object({ message: llmMessage })).min(1).max(4) });
+const llmVisual = z.object({
+  answer: z.string().max(4000),
+  visual: z.object({
+    title: z.string().max(200),
+    subtitle: z.string().max(4000).optional(),
+    type: visualType,
+    tableName: identifier,
+    xField: identifier.optional(),
+    yField: z.union([identifier, z.literal("*")]),
+    agg: aggregate,
+    legendField: identifier.optional(),
+    numberFormat: format.optional(),
+  }),
+});
+
 export class AskDataEngine {
   constructor(
     private db: FairBIDatabase,
     private visualEngine: VisualQueryEngine
   ) {}
 
-  async getStoredConfig(): Promise<StoredAiConfig> {
-    const row = await this.db.queryOne<{ value_json: string }>(
-      `SELECT value_json FROM _bi_settings WHERE key = 'ai_config'`
+  private readonly secrets = new SecretStorage();
+
+  private loadStoredRow() {
+    return this.db.metadataOne<{ value_json: string }>(
+      "SELECT value_json FROM _bi_settings WHERE key = 'ai_config'"
     );
-    if (row?.value_json) {
-      try {
-        const parsed = JSON.parse(row.value_json) as Partial<StoredAiConfig>;
-        const provider = parsed.provider ?? "litellm";
-        const preset = AI_PROVIDER_PRESETS[provider] ?? AI_PROVIDER_PRESETS.litellm;
-        return {
-          provider,
-          baseUrl: parsed.baseUrl || preset.baseUrl,
-          model: parsed.model || preset.defaultModel,
-          apiKey: parsed.apiKey ?? "",
-        };
-      } catch {
-        // fallback to env
-      }
+  }
+
+  async migrateSecrets() {
+    const row = await this.loadStoredRow();
+    if (!row) return;
+    const stored = JSON.parse(row.value_json) as StoredAiConfig;
+    if (!stored.apiKey || this.secrets.encrypted(stored.apiKey)) return;
+    await this.storeConfig(stored);
+  }
+
+  private keyContext(config: Pick<StoredAiConfig, "provider" | "baseUrl">) {
+    return `ai_config:${config.provider}:${new URL(config.baseUrl).origin}`;
+  }
+
+  async getStoredConfig(): Promise<StoredAiConfig> {
+    const row = await this.loadStoredRow();
+    if (row) {
+      const parsed = JSON.parse(row.value_json) as StoredAiConfig;
+      const preset = AI_PROVIDER_PRESETS[parsed.provider];
+      if (!preset) throw new Error("Invalid stored AI provider.");
+      return {
+        provider: parsed.provider,
+        baseUrl: parsed.baseUrl || preset.baseUrl,
+        model: parsed.model || preset.defaultModel,
+        apiKey: parsed.apiKey ? this.secrets.open(parsed.apiKey, this.keyContext({ provider: parsed.provider, baseUrl: parsed.baseUrl || preset.baseUrl })) : "",
+      };
     }
 
-    const envProvider = (process.env.FAIR_BI_AI_PROVIDER as AiProviderKind) || "litellm";
-    const preset = AI_PROVIDER_PRESETS[envProvider] ?? AI_PROVIDER_PRESETS.litellm;
+    const configured = process.env.FAIR_BI_AI_PROVIDER;
+    const provider = configured && Object.hasOwn(AI_PROVIDER_PRESETS, configured) ? configured as AiProviderKind : "litellm";
+    const preset = AI_PROVIDER_PRESETS[provider];
     return {
-      provider: envProvider,
+      provider,
       baseUrl: process.env.FAIR_BI_AI_BASE_URL || preset.baseUrl,
       model: process.env.FAIR_BI_AI_MODEL || preset.defaultModel,
       apiKey: process.env.FAIR_BI_AI_API_KEY || "",
@@ -82,18 +129,17 @@ export class AskDataEngine {
   async saveSettings(input: Partial<StoredAiConfig>): Promise<AiSettings> {
     const cur = await this.getStoredConfig();
     const provider = input.provider ?? cur.provider;
-    const preset = AI_PROVIDER_PRESETS[provider] ?? AI_PROVIDER_PRESETS.litellm;
+    const preset = AI_PROVIDER_PRESETS[provider];
+    const baseUrl = (input.baseUrl ?? (provider === cur.provider ? cur.baseUrl : preset.baseUrl)).trim();
+    const target = outboundUrl(baseUrl);
+    if (target.search) throw new HttpError(400, "An AI base URL cannot contain a query string.");
+    const changed = provider !== cur.provider || target.origin !== new URL(cur.baseUrl).origin;
     const next: StoredAiConfig = {
-      provider,
-      baseUrl: (input.baseUrl ?? cur.baseUrl ?? preset.baseUrl).trim(),
-      model: (input.model ?? cur.model ?? preset.defaultModel).trim(),
-      apiKey: input.apiKey !== undefined ? input.apiKey.trim() : cur.apiKey,
+      provider, baseUrl,
+      model: (input.model ?? (provider === cur.provider ? cur.model : preset.defaultModel)).trim(),
+      apiKey: input.apiKey !== undefined ? input.apiKey.trim() : changed ? "" : cur.apiKey,
     };
-
-    await this.db.exec(`
-      INSERT OR REPLACE INTO _bi_settings (key, value_json, updated_at)
-      VALUES ('ai_config', ${escapeSqlLiteral(JSON.stringify(next))}, ${escapeSqlLiteral(new Date().toISOString())})
-    `);
+    await this.storeConfig(next);
 
     return {
       provider: next.provider,
@@ -103,8 +149,16 @@ export class AskDataEngine {
     };
   }
 
+  private async storeConfig(config: StoredAiConfig) {
+    const apiKey = config.apiKey ? this.secrets.seal(config.apiKey, this.keyContext(config)) : "";
+    await this.db.metadataExec(
+      "INSERT OR REPLACE INTO _bi_settings (key, value_json, updated_at) VALUES ('ai_config', ?, ?)",
+      [JSON.stringify({ ...config, apiKey }), new Date().toISOString()]
+    );
+  }
+
   private async loadSchemaContext(): Promise<{ datasets: DatasetTable[]; measures: Measure[] }> {
-    const dsRows = await this.db.query<{
+    const dsRows = await this.db.metadataQuery<{
       name: string;
       display_name: string;
       source_type: "query" | "upload" | "seed";
@@ -123,7 +177,7 @@ export class AskDataEngine {
       updatedAt: r.updated_at,
     }));
 
-    const mRows = await this.db.query<{
+    const mRows = await this.db.metadataQuery<{
       id: string;
       name: string;
       table_name: string;
@@ -150,17 +204,16 @@ export class AskDataEngine {
   async ask(question: string, options?: { pageId?: string; rlsRules?: RlsRule[] }): Promise<AskDataResponse> {
     const cfg = await this.getStoredConfig();
     const { datasets, measures } = await this.loadSchemaContext();
-    const canCallRemoteLlm = Boolean(cfg.apiKey) || cfg.provider === "ollama";
+    const canCallRemoteLlm = !options?.rlsRules && (Boolean(cfg.apiKey) || cfg.provider === "ollama");
 
     if (canCallRemoteLlm) {
       try {
         return await this.runLlmAgent(question, cfg, datasets, measures, options);
-      } catch (err) {
+      } catch {
         const fallback = await this.runLocalSchemaFallback(question, datasets, measures, options);
-        const reason = err instanceof Error ? err.message : String(err);
         return {
           ...fallback,
-          answer: `${fallback.answer} (Note: ${AI_PROVIDER_PRESETS[cfg.provider].label} call fell back to local DuckDB parser: ${reason})`,
+          answer: `${fallback.answer} (Note: ${AI_PROVIDER_PRESETS[cfg.provider].label} call fell back to local DuckDB parser.)`,
         };
       }
     }
@@ -215,7 +268,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
 
     if (cfg.provider === "anthropic") {
       // Native Anthropic Messages API
-      const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, "")}/messages`, {
+      const res = await safeFetch(`${cfg.baseUrl.replace(/\/+$/, "")}/messages`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -229,8 +282,8 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
           messages: [{ role: "user", content: question }],
         }),
       });
-      if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      const body = (await res.json()) as { content?: { type: string; text?: string }[] };
+      if (!res.ok) throw new Error("AI provider rejected the request.");
+      const body = parseInput(anthropicReply, await res.json());
       finalText = body.content?.map((c) => c.text ?? "").join("\n") ?? "";
     } else {
       // Standard OpenAI-compatible Chat Completions with Tool Calling (LiteLLM, OpenRouter, OpenAI, Gemini, Ollama)
@@ -259,7 +312,7 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
       if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
 
       for (let step = 0; step < 3; step++) {
-        const res = await fetch(endpoint, {
+        const res = await safeFetch(endpoint, {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -267,37 +320,29 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
             messages,
             tools,
             temperature: 0.1,
+            max_tokens: 1024,
           }),
         });
-        if (!res.ok) throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-        const body = (await res.json()) as {
-          choices?: {
-            message?: {
-              content?: string | null;
-              tool_calls?: { id: string; function: { name: string; arguments: string } }[];
-            };
-          }[];
-        };
-        const msg = body.choices?.[0]?.message;
+        if (!res.ok) throw new Error("AI provider rejected the request.");
+        const body = parseInput(openAiReply, await res.json());
+        const msg = body.choices[0].message;
         if (!msg) break;
 
         if (msg.tool_calls && msg.tool_calls.length > 0) {
-          messages.push(msg);
+          messages.push({ role: "assistant", ...msg });
           for (const tc of msg.tool_calls) {
-            if (tc.function.name === "run_sql") {
-              const args = JSON.parse(tc.function.arguments || "{}") as { sql?: string };
-              const q = (args.sql ?? "").trim();
-              sqlUsed = q;
-              let resultText = "";
-              if (/^(SELECT|WITH|DESCRIBE|SHOW|SUMMARIZE)\b/i.test(q)) {
-                const rows = await this.db.query(q);
-                toolCalls.push({ name: "run_sql", summary: `${rows.length} rows` });
-                resultText = JSON.stringify(rows.slice(0, 25));
-              } else {
-                resultText = JSON.stringify({ error: "Only read-only SELECT allowed" });
-              }
-              messages.push({ role: "tool", tool_call_id: tc.id, content: resultText });
+            const args = parseInput(schemas.sql, JSON.parse(tc.function.arguments));
+            let resultText = JSON.stringify({ error: "The analytical query was rejected." });
+            try {
+              const rows = await this.db.readOnlySql(args.sql, 25);
+              sqlUsed = args.sql;
+              toolCalls.push({ name: "run_sql", summary: `${rows.length} rows` });
+              const encoded = JSON.stringify(rows);
+              if (encoded.length <= 64_000) resultText = encoded;
+            } catch (err) {
+              if (!(err instanceof HttpError)) throw err;
             }
+            messages.push({ role: "tool", tool_call_id: tc.id, content: resultText });
           }
           continue;
         }
@@ -313,30 +358,17 @@ Use the \`run_sql\` tool if needed to inspect real numbers, then return a concis
       return this.runLocalSchemaFallback(question, datasets, measures, options);
     }
 
-    const parsed = JSON.parse(jsonMatch[1]) as {
-      answer?: string;
-      visual?: {
-        title?: string;
-        subtitle?: string;
-        type?: VisualType;
-        tableName?: string;
-        xField?: string;
-        yField?: string;
-        agg?: VisualConfig["yFields"][number]["agg"];
-        legendField?: string;
-        numberFormat?: NumberFormat;
-      };
-    };
-
+    const parsed = parseInput(llmVisual, JSON.parse(jsonMatch[1]));
     const vSpec = parsed.visual;
-    const validTable = datasets.find((d) => d.name === vSpec?.tableName)?.name ?? datasets[0]?.name ?? "sales_enriched";
+    const validTable = datasets.find((dataset) => dataset.name === vSpec.tableName);
+    if (!validTable) throw new Error("AI chose an unavailable dataset.");
     const visual: VisualConfig = {
       id: `vis_ask_${crypto.randomUUID().slice(0, 6)}`,
       pageId: options?.pageId ?? "pg_overview",
       title: vSpec?.title || question.slice(0, 48),
       subtitle: vSpec?.subtitle || `Generated via ${AI_PROVIDER_PRESETS[cfg.provider].label} (${cfg.model})`,
       type: vSpec?.type || "column",
-      tableName: sanitizeIdentifier(validTable),
+      tableName: validTable.name,
       x: 0,
       y: 99,
       w: vSpec?.type === "kpi" ? 4 : 6,

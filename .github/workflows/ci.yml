@@ -30,10 +30,13 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Audit locked dependencies
+        run: bun audit
 
       - name: TypeScript typecheck
         run: bun run typecheck
@@ -118,7 +121,14 @@ jobs:
 
       - name: Smoke test container startup
         run: |
-          docker run -d --name fair-bi-ci -p 127.0.0.1:3101:3000 fair-bi:ci
+          export FAIR_BI_API_TOKEN="$(openssl rand -hex 32)"
+          export FAIR_BI_MCP_TOKEN="$(openssl rand -hex 32)"
+          export FAIR_BI_EMBED_SECRET="$(openssl rand -hex 32)"
+          export FAIR_BI_DATA_KEY="$(openssl rand -hex 32)"
+          docker run -d --name fair-bi-ci -p 127.0.0.1:3101:3000 \
+            --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --cpus 2 --memory 1g \
+            -v /data -e FAIR_BI_API_TOKEN -e FAIR_BI_MCP_TOKEN -e FAIR_BI_EMBED_SECRET -e FAIR_BI_DATA_KEY fair-bi:ci
           trap 'docker rm -fv fair-bi-ci >/dev/null' EXIT
           for i in $(seq 1 30); do
             if curl -fsS --max-time 2 http://127.0.0.1:3101/api/health >/dev/null 2>&1; then break; fi
@@ -128,3 +138,6 @@ jobs:
             docker logs fair-bi-ci
             exit 1
           fi
+          test "$(docker exec fair-bi-ci bun -e 'console.log(process.getuid())')" -ne 0
+          test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:3101/api/reports)" = 401
+          curl -fsS --max-time 5 -H "Authorization: Bearer $FAIR_BI_API_TOKEN" http://127.0.0.1:3101/api/reports >/dev/null

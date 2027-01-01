@@ -1,4 +1,6 @@
 import { FairBIDatabase, escapeSqlLiteral, quoteIdent } from "../db/duckdb";
+import { compileDuckDbMeasure, evalTsMeasure } from "./measureExpression";
+import { HttpError } from "../httpError";
 import type {
   ActiveFilter,
   AggregationType,
@@ -14,7 +16,7 @@ function aggSql(agg: AggregationType, field: string, measures: Map<string, Measu
     const m = measures.get(field);
     if (!m) throw new Error(`Measure not found: ${field}`);
     if (m.kind === "duckdb") {
-      return `(${m.expression})`;
+      return compileDuckDbMeasure(m.expression);
     }
     // Safe fallback if a TS measure wasn't evaluated in JS path
     return `COUNT(*)`;
@@ -39,44 +41,6 @@ function aggSql(agg: AggregationType, field: string, measures: Map<string, Measu
   }
 }
 
-/**
- * Evaluates a TypeScript measure expression over a bucket of rows.
- * Expressions have access to `rows`, `sum(col)`, `avg(col)`, `count()`, `min(col)`, `max(col)`, `countDistinct(col)`.
- */
-function evalTsMeasure(expression: string, rows: Record<string, unknown>[]): number {
-  const numVals = (col: string) =>
-    rows.map((r) => Number(r[col])).filter((v) => Number.isFinite(v));
-  const sum = (col: string) => numVals(col).reduce((a, b) => a + b, 0);
-  const avg = (col: string) => {
-    const vals = numVals(col);
-    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
-  };
-  const min = (col: string) => {
-    const vals = numVals(col);
-    return vals.length ? Math.min(...vals) : 0;
-  };
-  const max = (col: string) => {
-    const vals = numVals(col);
-    return vals.length ? Math.max(...vals) : 0;
-  };
-  const count = () => rows.length;
-  const countDistinct = (col: string) => new Set(rows.map((r) => r[col]).filter((v) => v != null)).size;
-
-  const fn = new Function(
-    "rows",
-    "sum",
-    "avg",
-    "min",
-    "max",
-    "count",
-    "countDistinct",
-    `return (${expression});`
-  );
-  const out = fn(rows, sum, avg, min, max, count, countDistinct);
-  const n = Number(out);
-  return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
-}
-
 export class VisualQueryEngine {
   constructor(private db: FairBIDatabase) {}
 
@@ -84,7 +48,7 @@ export class VisualQueryEngine {
     relationships: Relationship[];
     measures: Map<string, Measure>;
   }> {
-    const relRows = await this.db.query<{
+    const relRows = await this.db.metadataQuery<{
       id: string;
       from_table: string;
       from_column: string;
@@ -104,7 +68,7 @@ export class VisualQueryEngine {
       active: Boolean(r.active),
     }));
 
-    const measureRows = await this.db.query<{
+    const measureRows = await this.db.metadataQuery<{
       id: string;
       name: string;
       table_name: string;
@@ -143,39 +107,35 @@ export class VisualQueryEngine {
     excludeVisualId?: string,
     rlsRules?: RlsRule[]
   ): Promise<{ whereSql: string; applied: ActiveFilter[] }> {
-    const targetCols = new Set((await this.db.describeTable(targetTable)).map((c) => c.name));
+    const columns = await this.db.describeTable(targetTable).catch((error) => {
+      if (rlsRules) throw new HttpError(403, "No row policy covers this table.");
+      throw error;
+    });
+    const targetCols = new Set(columns.map((column) => column.name));
     const clauses: string[] = [];
     const applied: ActiveFilter[] = [];
 
-    // 0. Server-enforced Row-Level Security (RLS) predicates (never skippable by excludeVisualId)
-    if (rlsRules && rlsRules.length > 0) {
+    if (rlsRules) {
+      if (!rlsRules.length) throw new HttpError(403, "No row policy covers this table.");
       for (const rule of rlsRules) {
-        if (!rule.values || rule.values.length === 0) continue;
-        const valList = rule.values.map((v) => escapeSqlLiteral(String(v))).join(", ");
-        const sqlOp = rule.operator === "neq" ? "NOT IN" : "IN";
-
         if (rule.tableName === targetTable && targetCols.has(rule.column)) {
-          clauses.push(`CAST(${quoteIdent(rule.column)} AS VARCHAR) ${sqlOp} (${valList})`);
+          clauses.push(this.rulePredicate(rule));
           continue;
         }
-
-        const rel = relationships.find(
-          (r) =>
-            (r.fromTable === targetTable && r.toTable === rule.tableName) ||
-            (r.toTable === targetTable && r.fromTable === rule.tableName)
+        const rel = relationships.find((r) =>
+          (r.fromTable === targetTable && r.toTable === rule.tableName) ||
+          (r.toTable === targetTable && r.fromTable === rule.tableName));
+        if (!rel) throw new HttpError(403, "No row policy covers this table.");
+        const localCol = rel.fromTable === targetTable ? rel.fromColumn : rel.toColumn;
+        const foreignCol = rel.fromTable === targetTable ? rel.toColumn : rel.fromColumn;
+        const foreign = await this.db.describeTable(rule.tableName).catch(() => []);
+        if (!targetCols.has(localCol) || !foreign.some((col) => col.name === foreignCol) ||
+            !foreign.some((col) => col.name === rule.column)) {
+          throw new HttpError(403, "No row policy covers this table.");
+        }
+        clauses.push(
+          `${quoteIdent(localCol)} IN (SELECT ${quoteIdent(foreignCol)} FROM ${quoteIdent(rule.tableName)} WHERE ${this.rulePredicate(rule)})`
         );
-        if (rel) {
-          const localCol = rel.fromTable === targetTable ? rel.fromColumn : rel.toColumn;
-          const foreignCol = rel.fromTable === targetTable ? rel.toColumn : rel.fromColumn;
-          clauses.push(
-            `${quoteIdent(localCol)} IN (SELECT ${quoteIdent(foreignCol)} FROM ${quoteIdent(rule.tableName)} WHERE CAST(${quoteIdent(rule.column)} AS VARCHAR) ${sqlOp} (${valList}))`
-          );
-          continue;
-        }
-
-        if (targetCols.has(rule.column)) {
-          clauses.push(`CAST(${quoteIdent(rule.column)} AS VARCHAR) ${sqlOp} (${valList})`);
-        }
       }
     }
 
@@ -201,8 +161,11 @@ export class VisualQueryEngine {
       if (rel) {
         const localCol = rel.fromTable === targetTable ? rel.fromColumn : rel.toColumn;
         const foreignCol = rel.fromTable === targetTable ? rel.toColumn : rel.fromColumn;
+        const sourceWhere = rlsRules
+          ? (await this.buildWhereClause(f.tableName, [], relationships, undefined, rlsRules)).whereSql + " AND"
+          : "WHERE";
         clauses.push(
-          `${quoteIdent(localCol)} IN (SELECT ${quoteIdent(foreignCol)} FROM ${quoteIdent(f.tableName)} WHERE CAST(${quoteIdent(f.column)} AS VARCHAR) IN (${f.values.map((v) => escapeSqlLiteral(String(v))).join(", ")}))`
+          `${quoteIdent(localCol)} IN (SELECT ${quoteIdent(foreignCol)} FROM ${quoteIdent(f.tableName)} ${sourceWhere} CAST(${quoteIdent(f.column)} AS VARCHAR) IN (${f.values.map((v) => escapeSqlLiteral(String(v))).join(", ")}))`
         );
         applied.push(f);
         continue;
@@ -221,12 +184,23 @@ export class VisualQueryEngine {
     };
   }
 
+  private rulePredicate(rule: RlsRule) {
+    if (!rule.values?.length) return "1 = 0";
+    if (!["eq", "in", "neq"].includes(rule.operator)) throw new HttpError(403, "Invalid row policy.");
+    const values = rule.values.map((value) => escapeSqlLiteral(String(value))).join(", ");
+    return `CAST(${quoteIdent(rule.column)} AS VARCHAR) ${rule.operator === "neq" ? "NOT IN" : "IN"} (${values})`;
+  }
+
   async runVisualQuery(
     visual: VisualConfig,
     filters: ActiveFilter[],
     rlsRules?: RlsRule[]
   ): Promise<VisualQueryResponse> {
     const start = performance.now();
+    const limit = visual.limit;
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 1000)) {
+      throw new HttpError(400, "Visual limit must be between 1 and 1000.");
+    }
     const { relationships, measures } = await this.loadModelContext();
     const { whereSql, applied } = await this.buildWhereClause(
       visual.tableName,
@@ -240,11 +214,11 @@ export class VisualQueryEngine {
 
     // Table visual returns raw or grouped rows cleanly
     if (visual.type === "table") {
-      const limit = visual.limit ?? 200;
+      const tableLimit = limit ?? 200;
       const orderSql = visual.xField
         ? `ORDER BY ${quoteIdent(visual.xField)} ${visual.sortBy === "x_desc" ? "DESC" : "ASC"}`
         : "";
-      const rows = await this.db.query(`SELECT * FROM ${qTable} ${whereSql} ${orderSql} LIMIT ${limit}`);
+      const rows = await this.db.query(`SELECT * FROM ${qTable} ${whereSql} ${orderSql} LIMIT ${tableLimit}`);
       const countRow = await this.db.queryOne<{ cnt: number }>(
         `SELECT COUNT(*)::BIGINT AS cnt FROM ${qTable} ${whereSql}`
       );
@@ -273,8 +247,8 @@ export class VisualQueryEngine {
       if (visual.legendField) {
         selectParts.push(`CAST(${quoteIdent(visual.legendField)} AS VARCHAR) AS "series"`);
       }
-      const limit = visual.limit ?? 300;
-      const rows = await this.db.query(`SELECT ${selectParts.join(", ")} FROM ${qTable} ${whereSql} LIMIT ${limit}`);
+      const pointLimit = limit ?? 300;
+      const rows = await this.db.query(`SELECT ${selectParts.join(", ")} FROM ${qTable} ${whereSql} LIMIT ${pointLimit}`);
       return {
         visualId: visual.id,
         rows,
@@ -286,11 +260,19 @@ export class VisualQueryEngine {
     }
 
     // Check if any yField uses a custom TypeScript measure
+    for (const field of visual.yFields) {
+      if (field.agg === "measure" && measures.get(field.field)?.tableName !== visual.tableName) {
+        throw new HttpError(400, "Measure is unavailable on this table.");
+      }
+    }
     const usesTsMeasure = visual.yFields.some(
       (yf) => yf.agg === "measure" && measures.get(yf.field)?.kind === "ts"
     );
 
     if (usesTsMeasure) {
+      if (visual.yFields.some((field) => field.agg === "measure" && measures.get(field.field)?.kind === "duckdb")) {
+        throw new HttpError(400, "Use one measure language per visual.");
+      }
       const rawRows = await this.db.query(`SELECT * FROM ${qTable} ${whereSql}`);
       const groupKeys = [visual.xField, visual.legendField].filter(Boolean) as string[];
       const buckets = new Map<string, { meta: Record<string, unknown>; items: Record<string, unknown>[] }>();
@@ -409,7 +391,7 @@ export class VisualQueryEngine {
       }
     }
 
-    const limitSql = visual.limit && groupCols.length > 0 ? `LIMIT ${visual.limit}` : groupCols.length > 0 ? "LIMIT 120" : "";
+    const limitSql = groupCols.length > 0 ? `LIMIT ${limit ?? 120}` : "";
 
     const sql = `SELECT ${selectParts.join(", ")} FROM ${qTable} ${whereSql} ${groupSql} ${orderSql} ${limitSql}`;
     const rows = await this.db.query(sql);

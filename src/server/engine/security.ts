@@ -1,25 +1,32 @@
 import crypto from "node:crypto";
 import { FairBIDatabase, escapeSqlLiteral } from "../db/duckdb";
+import { HttpError } from "../httpError";
+import { parseInput, permission, roleRules } from "../schemas";
 import type { EmbedLink, RlsRole, RlsRule } from "@shared/types";
 
 export class SecurityEngine {
-  private signingSecret: string;
+  private readonly signingSecret: string | Buffer;
 
-  constructor(private db: FairBIDatabase) {
-    this.signingSecret = process.env.FAIR_BI_EMBED_SECRET ?? "fair-bi-local-embed-secret-v1";
+  constructor(private db: FairBIDatabase, signingSecret = process.env.FAIR_BI_EMBED_SECRET) {
+    if (signingSecret !== undefined && signingSecret.length < 32 ||
+        !signingSecret && process.env.NODE_ENV === "production") {
+      throw new Error("FAIR_BI_EMBED_SECRET must contain at least 32 characters.");
+    }
+    this.signingSecret = signingSecret || crypto.randomBytes(32);
   }
 
-  private signPayload(id: string, reportId: string): string {
-    const mac = crypto
-      .createHmac("sha256", this.signingSecret)
-      .update(`${id}:${reportId}`)
-      .digest("base64url")
-      .slice(0, 22);
-    return `fbi_${id.replace(/^emb_/, "")}_${mac}`;
+  private signPayload(link: Pick<EmbedLink, "id" | "reportId" | "roleId" | "expiresAt" | "allowFilters">): Buffer {
+    return crypto.createHmac("sha256", this.signingSecret)
+      .update(`${link.id}:${link.reportId}:${link.roleId ?? ""}:${link.expiresAt ?? ""}:${link.allowFilters ? 1 : 0}`)
+      .digest();
+  }
+
+  async revokeLegacyEmbeds() {
+    await this.db.metadataExec("DELETE FROM _bi_embeds WHERE NOT regexp_full_match(token, 'fbi_[0-9a-f]{32}_[A-Za-z0-9_-]{43}')");
   }
 
   async listRoles(): Promise<RlsRole[]> {
-    const rows = await this.db.query<{
+    const rows = await this.db.metadataQuery<{
       id: string;
       name: string;
       description: string;
@@ -32,29 +39,29 @@ export class SecurityEngine {
       id: r.id,
       name: r.name,
       description: r.description ?? "",
-      permission: r.permission ?? "viewer",
-      rules: JSON.parse(r.rules_json || "[]") as RlsRule[],
+      permission: parseInput(permission, r.permission),
+      rules: parseInput(roleRules, JSON.parse(r.rules_json || "[]")),
       createdAt: r.created_at,
     }));
   }
 
   async getRole(roleId: string | null | undefined): Promise<RlsRole | null> {
     if (!roleId) return null;
-    const row = await this.db.queryOne<{
+    const row = await this.db.metadataOne<{
       id: string;
       name: string;
       description: string;
       permission: RlsRole["permission"];
       rules_json: string;
       created_at: string;
-    }>(`SELECT * FROM _bi_rls_roles WHERE id = ${escapeSqlLiteral(roleId)}`);
+    }>("SELECT * FROM _bi_rls_roles WHERE id = ?", [roleId]);
     if (!row) return null;
     return {
       id: row.id,
       name: row.name,
       description: row.description ?? "",
-      permission: row.permission ?? "viewer",
-      rules: JSON.parse(row.rules_json || "[]") as RlsRule[],
+      permission: parseInput(permission, row.permission),
+      rules: parseInput(roleRules, JSON.parse(row.rules_json || "[]")),
       createdAt: row.created_at,
     };
   }
@@ -75,7 +82,7 @@ export class SecurityEngine {
       rules: input.rules ?? [],
       createdAt: now,
     };
-    await this.db.exec(`
+    await this.db.metadataExec(`
       INSERT INTO _bi_rls_roles (id, name, description, permission, rules_json, created_at)
       VALUES (
         ${escapeSqlLiteral(role.id)},
@@ -90,11 +97,11 @@ export class SecurityEngine {
   }
 
   async deleteRole(id: string): Promise<void> {
-    await this.db.exec(`DELETE FROM _bi_rls_roles WHERE id = ${escapeSqlLiteral(id)}`);
+    await this.db.metadataExec(`DELETE FROM _bi_rls_roles WHERE id = ${escapeSqlLiteral(id)}`);
   }
 
   async listEmbeds(): Promise<EmbedLink[]> {
-    const rows = await this.db.query<{
+    const rows = await this.db.metadataQuery<{
       id: string;
       token: string;
       name: string;
@@ -124,8 +131,10 @@ export class SecurityEngine {
     allowFilters?: boolean;
     expiresInDays?: number | null;
   }): Promise<EmbedLink> {
-    const id = `emb_${crypto.randomUUID().slice(0, 8)}`;
-    const token = this.signPayload(id, input.reportId);
+    const report = await this.db.metadataOne("SELECT id FROM _bi_reports WHERE id = ?", [input.reportId]);
+    if (!report) throw new HttpError(404, "Report not found.");
+    if (input.roleId && !(await this.getRole(input.roleId))) throw new HttpError(400, "Role not found.");
+    const id = `emb_${crypto.randomBytes(16).toString("hex")}`;
     const now = new Date().toISOString();
     const expiresAt =
       input.expiresInDays && input.expiresInDays > 0
@@ -134,7 +143,7 @@ export class SecurityEngine {
 
     const link: EmbedLink = {
       id,
-      token,
+      token: "",
       name: input.name.trim() || "Shared Embed Link",
       reportId: input.reportId,
       roleId: input.roleId || null,
@@ -143,7 +152,9 @@ export class SecurityEngine {
       createdAt: now,
     };
 
-    await this.db.exec(`
+    link.token = `fbi_${id.slice(4)}_${this.signPayload(link).toString("base64url")}`;
+
+    await this.db.metadataExec(`
       INSERT INTO _bi_embeds (id, token, name, report_id, role_id, allow_filters, expires_at, created_at)
       VALUES (
         ${escapeSqlLiteral(link.id)},
@@ -160,7 +171,9 @@ export class SecurityEngine {
   }
 
   async verifyEmbedToken(token: string): Promise<{ embed: EmbedLink; role: RlsRole | null } | null> {
-    const row = await this.db.queryOne<{
+    const match = /^fbi_([0-9a-f]{32})_([a-zA-Z0-9_-]{43})$/.exec(token);
+    if (!match) return null;
+    const row = await this.db.metadataOne<{
       id: string;
       token: string;
       name: string;
@@ -169,10 +182,10 @@ export class SecurityEngine {
       allow_filters: boolean;
       expires_at: string | null;
       created_at: string;
-    }>(`SELECT * FROM _bi_embeds WHERE token = ${escapeSqlLiteral(token)}`);
+    }>("SELECT * FROM _bi_embeds WHERE id = ?", [`emb_${match[1]}`]);
 
     if (!row) return null;
-    if (row.expires_at && Date.parse(row.expires_at) < Date.now()) {
+    if (row.expires_at && !(Date.parse(row.expires_at) > Date.now())) {
       return null;
     }
 
@@ -187,11 +200,14 @@ export class SecurityEngine {
       createdAt: row.created_at,
     };
 
+    const expected = this.signPayload(embed).toString("base64url");
+    if (!crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(expected))) return null;
     const role = await this.getRole(embed.roleId);
+    if (embed.roleId && !role) return null;
     return { embed, role };
   }
 
   async deleteEmbed(id: string): Promise<void> {
-    await this.db.exec(`DELETE FROM _bi_embeds WHERE id = ${escapeSqlLiteral(id)}`);
+    await this.db.metadataExec(`DELETE FROM _bi_embeds WHERE id = ${escapeSqlLiteral(id)}`);
   }
 }

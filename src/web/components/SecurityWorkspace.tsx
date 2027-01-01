@@ -327,6 +327,7 @@ export function SecurityWorkspace({
             </div>
           ) : (
             embeds.map((emb) => {
+              if (!/^[a-zA-Z0-9_-]+$/.test(emb.token)) return null;
               const url = `${window.location.origin}/embed/${emb.token}`;
               const iframe = `<iframe src="${url}" width="100%" height="760" frameborder="0" style="border-radius:16px"></iframe>`;
               const rptName = reports.find((r) => r.id === emb.reportId)?.name ?? emb.reportId;

@@ -1,5 +1,6 @@
 import { FairBIDatabase, escapeSqlLiteral } from "../db/duckdb";
 import { BunQueryEngine } from "./bunQueryEngine";
+import { safeFetch } from "./safeFetch";
 import { VisualQueryEngine } from "./visualQueryEngine";
 import type { AlertOperator, DataAlert, QuerySchedule } from "@shared/types";
 
@@ -33,8 +34,8 @@ export class AutomationEngine {
   start(pollIntervalMs = 30_000): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      this.tick().catch((err) => {
-        console.error("[fair-bi] Scheduler tick error:", err instanceof Error ? err.message : err);
+      this.tick().catch(() => {
+        console.error("[fair-bi] Scheduler tick failed.");
       });
     }, pollIntervalMs);
   }
@@ -47,7 +48,7 @@ export class AutomationEngine {
   }
 
   async listSchedules(): Promise<QuerySchedule[]> {
-    const rows = await this.db.query<{
+    const rows = await this.db.metadataQuery<{
       id: string;
       query_id: string;
       name: string;
@@ -73,7 +74,7 @@ export class AutomationEngine {
   }
 
   async listAlerts(): Promise<DataAlert[]> {
-    const rows = await this.db.query<{
+    const rows = await this.db.metadataQuery<{
       id: string;
       name: string;
       table_name: string;
@@ -132,7 +133,7 @@ export class AutomationEngine {
       const status: DataAlert["lastStatus"] = triggered ? "triggered" : "ok";
       const triggeredAt = triggered ? now : alert.lastTriggeredAt;
 
-      await this.db.exec(`
+      await this.db.metadataExec(`
         UPDATE _bi_alerts
         SET last_value = ${value},
             last_status = ${escapeSqlLiteral(status)},
@@ -142,7 +143,7 @@ export class AutomationEngine {
       `);
 
       if (triggered && alert.webhookUrl && /^https?:\/\//i.test(alert.webhookUrl)) {
-        fetch(alert.webhookUrl, {
+        await safeFetch(alert.webhookUrl, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
@@ -156,7 +157,7 @@ export class AutomationEngine {
             value,
             triggeredAt: now,
           }),
-        }).catch(() => {
+        }, 64 * 1024).catch(() => {
           // best-effort webhook delivery
         });
       }
@@ -169,7 +170,7 @@ export class AutomationEngine {
         lastTriggeredAt: triggeredAt,
       };
     } catch {
-      await this.db.exec(`
+      await this.db.metadataExec(`
         UPDATE _bi_alerts
         SET last_status = 'error',
             last_checked_at = ${escapeSqlLiteral(now)}
@@ -205,7 +206,7 @@ export class AutomationEngine {
         const dueMs = sch.nextRunAt ? Date.parse(sch.nextRunAt) : 0;
         if (dueMs > nowMs) continue;
 
-        const qRow = await this.db.queryOne<{
+        const qRow = await this.db.metadataOne<{
           id: string;
           name: string;
           target_table: string;
@@ -233,7 +234,7 @@ export class AutomationEngine {
 
         const nowIso = new Date().toISOString();
         const nextIso = new Date(Date.now() + Math.max(1, sch.intervalMinutes) * 60_000).toISOString();
-        await this.db.exec(`
+        await this.db.metadataExec(`
           UPDATE _bi_schedules
           SET last_run_at = ${escapeSqlLiteral(nowIso)},
               next_run_at = ${escapeSqlLiteral(nextIso)},

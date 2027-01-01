@@ -1,8 +1,24 @@
-import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import { DuckDBInstance, type DuckDBConnection, type DuckDBValue, type DuckDBResultReader } from "@duckdb/node-api";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { HttpError } from "../httpError";
+import { validateReadOnlySql } from "./readOnlySql";
 import fs from "node:fs";
 import path from "node:path";
 import type { ColumnProfile, TableColumn } from "@shared/types";
 
+export const MAX_DATA_ROWS = 50_000;
+
+export const lockedDuckDBOptions = {
+  enable_external_access: "false",
+  autoinstall_known_extensions: "false",
+  autoload_known_extensions: "false",
+  allow_unsigned_extensions: "false",
+  allow_community_extensions: "false",
+  memory_limit: "256MB",
+  threads: "2",
+  max_temp_directory_size: "256MB",
+};
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 export function sanitizeIdentifier(input: string): string {
@@ -52,7 +68,7 @@ export function normalizeJsonValue(v: unknown): unknown {
       const ms = Number(((v as Record<string, unknown>).micros as bigint) / 1000n);
       return new Date(ms).toISOString();
     }
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
       out[k] = normalizeJsonValue(val);
     }
@@ -65,10 +81,13 @@ export class FairBIDatabase {
   private instance!: DuckDBInstance;
   private conn!: DuckDBConnection;
   private dbPath: string;
+  private metadataInstance!: DuckDBInstance;
+  private metadataConn!: DuckDBConnection;
   private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(dbPath?: string) {
-    this.dbPath = dbPath ?? process.env.FAIR_BI_DB_PATH ?? path.resolve(process.cwd(), "data", "fair-bi.duckdb");
+    const configured = dbPath ?? process.env.FAIR_BI_DB_PATH ?? "data/fair-bi.duckdb";
+    this.dbPath = configured === ":memory:" ? configured : path.resolve(configured);
   }
 
   getDbPath(): string {
@@ -80,9 +99,57 @@ export class FairBIDatabase {
       const dir = path.dirname(this.dbPath);
       fs.mkdirSync(dir, { recursive: true });
     }
-    this.instance = await DuckDBInstance.create(this.dbPath);
+    const metadataPath = this.dbPath === ":memory:" ? ":memory:" : `${this.dbPath}.metadata.duckdb`;
+    // Migrate before either runtime connection exists. The analytical connection
+    // never attaches the metadata file, including while handling a request.
+    if (metadataPath !== ":memory:") await this.migrateMetadata(metadataPath);
+    this.metadataInstance = await DuckDBInstance.create(metadataPath, lockedDuckDBOptions);
+    this.metadataConn = await this.metadataInstance.connect();
+    await this.initMetadataSchema(this.metadataConn);
+    await this.metadataConn.run("SET lock_configuration = true");
+    this.instance = await DuckDBInstance.create(this.dbPath, lockedDuckDBOptions);
     this.conn = await this.instance.connect();
-    await this.initMetadataSchema();
+    await this.conn.run("SET lock_configuration = true");
+  }
+
+  private async migrateMetadata(metadataPath: string) {
+    if (!fs.existsSync(this.dbPath)) return;
+    const instance = await DuckDBInstance.create(this.dbPath, {
+      autoinstall_known_extensions: "false", autoload_known_extensions: "false",
+      allow_community_extensions: "false", allow_unsigned_extensions: "false",
+    });
+    const conn = await instance.connect();
+    try {
+      const legacy = await conn.runAndReadAll(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND starts_with(table_name, '_bi_') AND table_type = 'BASE TABLE'"
+      );
+      const tables = legacy.getRows().map(([name]) => String(name)).filter((name) => /^_bi_[a-z_]+$/.test(name));
+      if (!tables.length) return;
+      await conn.run(`ATTACH ${escapeSqlLiteral(path.resolve(metadataPath))} AS bi_metadata`);
+      await conn.run("USE bi_metadata");
+      await this.initMetadataSchema(conn);
+      const source = await conn.runAndReadAll("SELECT database_name FROM duckdb_databases() WHERE path = ?", [path.resolve(this.dbPath)]);
+      const sourceName = source.getRows()[0]?.[0];
+      if (typeof sourceName !== "string") throw new Error("Cannot locate legacy analytical catalog");
+      const sourceCatalog = `"${sourceName.replaceAll('"', '""')}"`;
+      const known = await conn.runAndReadAll("SELECT table_name FROM information_schema.tables WHERE table_catalog = 'bi_metadata'");
+      const knownTables = new Set(known.getRows().map(([name]) => String(name)));
+      const copied = tables.filter((table) => knownTables.has(table));
+      await conn.run("BEGIN");
+      for (const table of copied) {
+        await conn.run(`INSERT INTO bi_metadata.main.${quoteIdent(table)} BY NAME SELECT * FROM ${sourceCatalog}.main.${quoteIdent(table)} ON CONFLICT DO NOTHING`);
+      }
+      await conn.run("COMMIT");
+      await conn.run("CHECKPOINT bi_metadata");
+      await conn.run("BEGIN");
+      for (const table of copied) {
+        await conn.run(`DROP TABLE ${sourceCatalog}.main.${quoteIdent(table)}`);
+      }
+      await conn.run("COMMIT");
+    } finally {
+      conn.closeSync();
+      instance.closeSync();
+    }
   }
 
   private async enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -105,21 +172,74 @@ export class FairBIDatabase {
     });
   }
 
-  async query<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+  async query<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T[]> {
+    return this.enqueue(() => this.read<T>(this.conn, sql, params));
+  }
+
+  async queryOne<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T | null> {
+    return (await this.query<T>(sql, params))[0] ?? null;
+  }
+
+  async metadataExec(sql: string, params?: DuckDBValue[]): Promise<void> {
+    await this.enqueue(() => this.metadataConn.run(sql, params));
+  }
+
+  async metadataQuery<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T[]> {
+    return this.enqueue(() => this.read<T>(this.metadataConn, sql, params));
+  }
+
+  async metadataOne<T = Record<string, unknown>>(sql: string, params?: DuckDBValue[]): Promise<T | null> {
+    return (await this.metadataQuery<T>(sql, params))[0] ?? null;
+  }
+
+  private async read<T>(conn: DuckDBConnection, sql: string, params?: DuckDBValue[]) {
+    const timer = setTimeout(() => conn.interrupt(), 8_000);
+    try {
+      const reader = await conn.streamAndReadUntil(sql, MAX_DATA_ROWS + 1, params);
+      if (reader.currentRowCount > MAX_DATA_ROWS) throw new HttpError(400, "Query exceeds the row limit.");
+      return reader.getRowObjectsJson().map((row) => normalizeJsonValue(row) as T);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async readOnlySql(sql: string, limit = 500): Promise<Record<string, unknown>[]> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_DATA_ROWS) {
+      throw new HttpError(400, "Invalid SQL row limit.");
+    }
+    // Use a separate connection so session-local settings or functions cannot
+    // affect later requests. All connections inherit the locked instance config.
     return this.enqueue(async () => {
-      const reader = await this.conn.runAndReadAll(sql);
-      const raw = reader.getRowObjectsJson();
-      return raw.map((row) => normalizeJsonValue(row) as T);
+      const conn = await this.instance.connect();
+      const timer = setTimeout(() => conn.interrupt(), 8_000);
+      try {
+        await validateReadOnlySql(conn, sql);
+        const reader = await conn.streamAndReadUntil(sql, limit);
+        const rows = [];
+        let bytes = 0;
+        for (const row of reader.getRowObjectsJson().slice(0, limit)) {
+          const value = normalizeJsonValue(row) as Record<string, unknown>;
+          bytes += Buffer.byteLength(JSON.stringify(value));
+          if (bytes > 8 * 1024 * 1024) throw new HttpError(400, "Query exceeds the response size limit.");
+          rows.push(value);
+        }
+        return rows;
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(400, "Analytical query could not be executed.");
+      } finally {
+        clearTimeout(timer);
+        conn.closeSync();
+      }
     });
   }
 
-  async queryOne<T = Record<string, unknown>>(sql: string): Promise<T | null> {
-    const rows = await this.query<T>(sql);
-    return rows[0] ?? null;
+  async validateConnectorSql(sql: string) {
+    await this.enqueue(() => validateReadOnlySql(this.conn, sql));
   }
 
-  private async initMetadataSchema(): Promise<void> {
-    await this.exec(`
+  private async initMetadataSchema(conn: DuckDBConnection): Promise<void> {
+    await conn.run(`
       CREATE TABLE IF NOT EXISTS _bi_datasets (
         name VARCHAR PRIMARY KEY,
         display_name VARCHAR NOT NULL,
@@ -194,8 +314,10 @@ export class FairBIDatabase {
         page_id VARCHAR NOT NULL,
         name VARCHAR NOT NULL,
         filters_json VARCHAR DEFAULT '[]',
-        created_at VARCHAR NOT NULL
+        created_at VARCHAR NOT NULL,
+        role_id VARCHAR
       );
+      ALTER TABLE _bi_bookmarks ADD COLUMN IF NOT EXISTS role_id VARCHAR;
 
       CREATE TABLE IF NOT EXISTS _bi_schedules (
         id VARCHAR PRIMARY KEY,
@@ -277,133 +399,147 @@ export class FairBIDatabase {
     `);
   }
 
-  /**
-   * Persist an array of JSON rows directly into a strongly typed DuckDB table.
-   * Uses DuckDB's native read_json_auto on a temporary NDJSON file for fast,
-   * exact type inference (BIGINT, DOUBLE, BOOLEAN, DATE, TIMESTAMP, VARCHAR)
-   * and atomically replaces the target table.
-   */
   async persistRowsToTable(
     rawTableName: string,
     rows: Record<string, unknown>[],
     meta: { displayName?: string; sourceType: "query" | "upload" | "seed"; queryId?: string | null }
-  ): Promise<{ tableName: string; rowCount: number; columns: TableColumn[] }> {
-    const tableName = sanitizeIdentifier(rawTableName);
-    if (tableName.startsWith("_bi_")) {
-      throw new Error("Table name cannot start with reserved prefix _bi_");
-    }
-
-    const qTable = quoteIdent(tableName);
-
-    if (rows.length === 0) {
-      await this.exec(`CREATE OR REPLACE TABLE ${qTable} ("_empty" VARCHAR)`);
-      await this.exec(`DELETE FROM ${qTable}`);
-    } else {
-      const tmpDir = path.resolve(process.cwd(), "data", ".tmp");
-      fs.mkdirSync(tmpDir, { recursive: true });
-      const tmpFile = path.join(tmpDir, `ingest_${tableName}_${Date.now()}_${Math.random().toString(36).slice(2)}.ndjson`);
-
-      try {
-        // Normalize keys so column names are clean and consistent
-        const ndjson = rows
-          .map((row) => {
-            const clean: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(row)) {
-              const colKey = k.trim();
-              if (!colKey) continue;
-              clean[colKey] = v === undefined ? null : v;
-            }
-            return JSON.stringify(clean);
-          })
-          .join("\n");
-
-        await Bun.write(tmpFile, ndjson);
-        const escapedPath = tmpFile.replace(/'/g, "''");
-        await this.exec(
-          `CREATE OR REPLACE TABLE ${qTable} AS SELECT * FROM read_json_auto('${escapedPath}', format='newline_delimited', maximum_object_size=67108864)`
-        );
-      } finally {
-        try {
-          fs.unlinkSync(tmpFile);
-        } catch {
-          // ignore cleanup errors
-        }
-      }
-    }
-
-    const columns = await this.describeTable(tableName);
-    const countRow = await this.queryOne<{ cnt: number }>(`SELECT COUNT(*)::BIGINT AS cnt FROM ${qTable}`);
-    const rowCount = Number(countRow?.cnt ?? 0);
-    const now = new Date().toISOString();
-    const displayName = meta.displayName ?? tableName.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-
-    await this.exec(`
-      INSERT OR REPLACE INTO _bi_datasets (name, display_name, source_type, query_id, row_count, columns_json, updated_at)
-      VALUES (
-        ${escapeSqlLiteral(tableName)},
-        ${escapeSqlLiteral(displayName)},
-        ${escapeSqlLiteral(meta.sourceType)},
-        ${escapeSqlLiteral(meta.queryId ?? null)},
-        ${rowCount},
-        ${escapeSqlLiteral(JSON.stringify(columns))},
-        ${escapeSqlLiteral(now)}
-      )
-    `);
-
-    return { tableName, rowCount, columns };
+  ) {
+    if (rows.length > MAX_DATA_ROWS) throw new HttpError(413, "Import exceeds the row limit.");
+    return this.persistFile(rawTableName, rows.map((row) => JSON.stringify(row)).join("\n"), "json", meta);
   }
 
-  /**
-   * Persist CSV text directly using DuckDB's native read_csv_auto engine.
-   */
   async persistCsvToTable(
     rawTableName: string,
     csvContent: string,
     meta: { displayName?: string; sourceType: "upload" | "seed" }
-  ): Promise<{ tableName: string; rowCount: number; columns: TableColumn[] }> {
-    const tableName = sanitizeIdentifier(rawTableName);
-    if (tableName.startsWith("_bi_")) {
-      throw new Error("Table name cannot start with reserved prefix _bi_");
-    }
-    const qTable = quoteIdent(tableName);
-    const tmpDir = path.resolve(process.cwd(), "data", ".tmp");
-    fs.mkdirSync(tmpDir, { recursive: true });
-    const tmpFile = path.join(tmpDir, `csv_${tableName}_${Date.now()}_${Math.random().toString(36).slice(2)}.csv`);
+  ) {
+    return this.persistFile(rawTableName, csvContent, "csv", meta);
+  }
 
+  async persistParquetToTable(
+    rawTableName: string,
+    content: Uint8Array[],
+    meta: { displayName?: string; sourceType: "upload" }
+  ) {
+    return this.persistFile(rawTableName, content, "parquet", meta);
+  }
+
+  private async persistFile(
+    rawTableName: string,
+    content: string | Uint8Array[],
+    format: "json" | "csv" | "parquet",
+    meta: { displayName?: string; sourceType: "query" | "upload" | "seed"; queryId?: string | null }
+  ) {
+    const bytes = typeof content === "string" ? Buffer.byteLength(content) : content.reduce((sum, item) => sum + item.byteLength, 0);
+    if (bytes > 16 * 1024 * 1024) throw new HttpError(413, "Import exceeds the size limit.");
+    const tableName = sanitizeIdentifier(rawTableName);
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "fair-bi-ingest-"));
+    const inputs = typeof content === "string" ? [content] : content;
+    const files: string[] = [];
     try {
-      await Bun.write(tmpFile, csvContent);
-      const escapedPath = tmpFile.replace(/'/g, "''");
-      await this.exec(
-        `CREATE OR REPLACE TABLE ${qTable} AS SELECT * FROM read_csv_auto('${escapedPath}', header=true, normalize_names=true)`
-      );
-    } finally {
+      for (const input of inputs) {
+        const file = path.join(dir, `${randomUUID()}.${format}`);
+        fs.writeFileSync(file, input, { mode: 0o600, flag: "wx" });
+        files.push(file);
+      }
+      const instance = await DuckDBInstance.create(":memory:", {
+        ...lockedDuckDBOptions,
+        enable_external_access: "true",
+      });
+      const conn = await instance.connect();
+      const timer = setTimeout(() => conn.interrupt(), 8_000);
       try {
-        fs.unlinkSync(tmpFile);
-      } catch {
-        // ignore
+        await conn.run(`SET allowed_paths = [${files.map(escapeSqlLiteral).join(", ")}]`);
+        await conn.run("SET enable_external_access = false");
+        await conn.run("SET lock_configuration = true");
+        const source = format === "csv" ? "read_csv(?, header=true, normalize_names=true)"
+          : format === "parquet" ? `read_parquet([${files.map(() => "?").join(", ")}], union_by_name=true)` : "read_json(?, format='newline_delimited')";
+        const result = content === ""
+          ? await conn.runAndReadAll('SELECT NULL::VARCHAR AS "_empty" WHERE FALSE')
+          : await conn.streamAndReadAll(`SELECT * FROM ${source} LIMIT ${MAX_DATA_ROWS + 1}`, files);
+        return await this.storeImportedRows(tableName, result, meta);
+      } finally {
+        clearTimeout(timer);
+        conn.closeSync();
+        instance.closeSync();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  async storeImportedRows(
+    rawTableName: string,
+    result: DuckDBResultReader,
+    meta: { displayName?: string; sourceType: "query" | "upload" | "seed"; queryId?: string | null }
+  ) {
+    const tableName = sanitizeIdentifier(rawTableName);
+    const qTable = quoteIdent(tableName);
+    const rowCount = result.currentRowCount;
+    if (rowCount > MAX_DATA_ROWS || result.columnCount > 128) {
+      throw new HttpError(413, "Import exceeds the row or column limit.");
+    }
+    const columns = result.deduplicatedColumnNames().map((name, i) => {
+      const type = result.columnType(i).toString();
+      // Primitive type spellings come from DuckDB. Structured values are
+      // transferred as JSON text, so field names never become SQL syntax.
+      const simple = /^(?:[A-Z][A-Z0-9_ ]{0,40}|DECIMAL\(\d{1,2},\s*\d{1,2}\))$/.test(type) && type !== "NULL";
+      return { name, type: simple ? type : "VARCHAR", simple };
+    });
+    const sqlColumns = columns.map((column) =>
+      `"${column.name.replaceAll('"', '""')}" ${column.type}`).join(", ");
+    const rows = result.getRows();
+    const normalized = columns.every((column) => column.simple) ? null : result.getRowsJson();
+    await this.enqueue(async () => {
+      await this.conn.run("BEGIN");
+      try {
+        await this.conn.run(`CREATE OR REPLACE TABLE ${qTable} (${sqlColumns})`);
+        const appender = await this.conn.createAppender(tableName);
+        try {
+          for (let i = 0; i < rows.length; i++) {
+            rows[i].forEach((value, j) => {
+              if (value === null) appender.appendNull();
+              else if (columns[j].simple) appender.appendValue(value, result.columnType(j));
+              else appender.appendVarchar(JSON.stringify(normalized?.[i][j]));
+            });
+            appender.endRow();
+          }
+        } finally {
+          appender.closeSync();
+        }
+        await this.conn.run("COMMIT");
+      } catch (err) {
+        await this.conn.run("ROLLBACK");
+        throw err;
+      }
+      const schema = columns.map(({ name, type }) => ({ name, type, nullable: true }));
+      const displayName = meta.displayName ?? tableName.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      await this.metadataConn.run(
+        "INSERT OR REPLACE INTO _bi_datasets (name, display_name, source_type, query_id, row_count, columns_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [tableName, displayName, meta.sourceType, meta.queryId ?? null, rowCount, JSON.stringify(schema), new Date().toISOString()]
+      );
+    });
+    return { tableName, rowCount, columns: columns.map(({ name, type }) => ({ name, type, nullable: true })) };
+  }
+
+  async datasetExport(tableName: string) {
+    const table = quoteIdent(tableName);
+    const columns = (await this.describeTable(tableName)).map((column) => column.name);
+    const count = await this.queryOne<{ rows: number }>(`SELECT COUNT(*) AS rows FROM ${table}`);
+    if (Number(count?.rows ?? 0) > MAX_DATA_ROWS) throw new HttpError(413, "Dataset exceeds the export row limit.");
+    const instance = this.instance;
+    async function* rows() {
+      const conn = await instance.connect();
+      const timer = setTimeout(() => conn.interrupt(), 10_000);
+      try {
+        const result = await conn.stream(`SELECT * FROM ${table} LIMIT ${MAX_DATA_ROWS}`);
+        yield* result.yieldRowObjectJson();
+      } finally {
+        clearTimeout(timer);
+        conn.closeSync();
       }
     }
-
-    const columns = await this.describeTable(tableName);
-    const countRow = await this.queryOne<{ cnt: number }>(`SELECT COUNT(*)::BIGINT AS cnt FROM ${qTable}`);
-    const rowCount = Number(countRow?.cnt ?? 0);
-    const now = new Date().toISOString();
-    const displayName = meta.displayName ?? tableName.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-
-    await this.exec(`
-      INSERT OR REPLACE INTO _bi_datasets (name, display_name, source_type, query_id, row_count, columns_json, updated_at)
-      VALUES (
-        ${escapeSqlLiteral(tableName)},
-        ${escapeSqlLiteral(displayName)},
-        ${escapeSqlLiteral(meta.sourceType)},
-        NULL,
-        ${rowCount},
-        ${escapeSqlLiteral(JSON.stringify(columns))},
-        ${escapeSqlLiteral(now)}
-      )
-    `);
-
-    return { tableName, rowCount, columns };
+    return { columns, rows: rows() };
   }
 
   async describeTable(tableName: string): Promise<TableColumn[]> {
@@ -469,15 +605,15 @@ export class FairBIDatabase {
   async dropDataset(tableName: string): Promise<void> {
     const qTable = quoteIdent(tableName);
     await this.exec(`DROP TABLE IF EXISTS ${qTable}`);
-    await this.exec(`DELETE FROM _bi_datasets WHERE name = ${escapeSqlLiteral(tableName)}`);
-    await this.exec(
+    await this.metadataExec(`DELETE FROM _bi_datasets WHERE name = ${escapeSqlLiteral(tableName)}`);
+    await this.metadataExec(
       `DELETE FROM _bi_relationships WHERE from_table = ${escapeSqlLiteral(tableName)} OR to_table = ${escapeSqlLiteral(tableName)}`
     );
   }
 
   async listUserTables(): Promise<string[]> {
     const rows = await this.query<{ table_name: string }>(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_name NOT LIKE '_bi_%' ORDER BY table_name`
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND NOT starts_with(table_name, '_bi_') ORDER BY table_name`
     );
     return rows.map((r) => r.table_name);
   }
@@ -486,6 +622,8 @@ export class FairBIDatabase {
     try {
       this.conn?.closeSync();
       this.instance?.closeSync();
+      this.metadataConn?.closeSync();
+      this.metadataInstance?.closeSync();
     } catch {
       // ignore
     }

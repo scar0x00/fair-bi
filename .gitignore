@@ -9,3 +9,8 @@ data/
 .gemini/
 .opencode/
 
+.env
+.env.*
+!.env.example
+*.pem
+*.key
