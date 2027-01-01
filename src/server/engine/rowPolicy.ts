@@ -3,6 +3,11 @@ import { HttpError } from "../httpError";
 import type { Relationship, RlsRule } from "@shared/types";
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/;
+const STRICT_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const FLOAT_TYPE_RE = /^(?:DOUBLE|FLOAT|REAL|FLOAT4|FLOAT8)$/i;
+const EXACT_NUMERIC_TYPE_RE =
+  /^(?:TINYINT|SMALLINT|INTEGER|INT|INT1|INT2|INT4|INT8|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|DECIMAL(?:\s*\(.*\))?|NUMERIC(?:\s*\(.*\))?)$/i;
+const BOOLEAN_TYPE_RE = /^BOOL(?:EAN)?$/i;
 const VALID_CARDINALITIES = new Set<Relationship["cardinality"]>([
   "many-to-one",
   "one-to-many",
@@ -16,14 +21,26 @@ export function isPolicyIdentifier(name: unknown): name is string {
   return typeof name === "string" && SAFE_IDENT_RE.test(name) && !/^_bi_/i.test(name);
 }
 
+/**
+ * DuckDB resolves double-quoted table identifiers case-insensitively, so graph
+ * lookups, cycle/duplicate detection, and rule grouping must canonicalize table
+ * names to lowercase.
+ */
+export function canonicalTableName(name: string): string {
+  return name.toLowerCase();
+}
+
 function edgePairKey(a: string, b: string): string {
-  return a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
+  const ca = canonicalTableName(a);
+  const cb = canonicalTableName(b);
+  return ca < cb ? `${ca}\u0000${cb}` : `${cb}\u0000${ca}`;
 }
 
 export interface PolicyGraph {
   adjacency: Map<string, { neighbor: string; relationship: Relationship }[]>;
   seenPairs: Map<string, Relationship>;
   ambiguousPairs: Set<string>;
+  invalidPairs: Set<string>;
   invalidTables: Set<string>;
 }
 
@@ -45,6 +62,7 @@ export function buildPolicyGraph(relationships: Relationship[]): PolicyGraph {
   const adjacency: PolicyGraph["adjacency"] = new Map();
   const seenPairs = new Map<string, Relationship>();
   const ambiguousPairs = new Set<string>();
+  const invalidPairs = new Set<string>();
   const invalidTables = new Set<string>();
 
   for (const rel of relationships) {
@@ -55,24 +73,27 @@ export function buildPolicyGraph(relationships: Relationship[]): PolicyGraph {
     const fromColValid = isPolicyIdentifier(rel.fromColumn);
     const toColValid = isPolicyIdentifier(rel.toColumn);
     const cardinalityValid = VALID_CARDINALITIES.has(rel.cardinality);
+    const fromKey = fromValid ? canonicalTableName(rel.fromTable) : "";
+    const toKey = toValid ? canonicalTableName(rel.toTable) : "";
 
-    if (!fromValid || !toValid || !fromColValid || !toColValid || !cardinalityValid || rel.fromTable === rel.toTable) {
-      if (fromValid) invalidTables.add(rel.fromTable);
-      if (toValid) invalidTables.add(rel.toTable);
+    if (!fromValid || !toValid || !fromColValid || !toColValid || !cardinalityValid || fromKey === toKey) {
+      if (fromValid) invalidTables.add(fromKey);
+      if (toValid) invalidTables.add(toKey);
+      if (fromValid && toValid) invalidPairs.add(edgePairKey(fromKey, toKey));
       continue;
     }
 
-    const pair = edgePairKey(rel.fromTable, rel.toTable);
+    const pair = edgePairKey(fromKey, toKey);
     if (seenPairs.has(pair)) {
       ambiguousPairs.add(pair);
       continue;
     }
     seenPairs.set(pair, rel);
-    addAdjacency(adjacency, rel.fromTable, rel.toTable, rel);
-    addAdjacency(adjacency, rel.toTable, rel.fromTable, rel);
+    addAdjacency(adjacency, fromKey, toKey, rel);
+    addAdjacency(adjacency, toKey, fromKey, rel);
   }
 
-  return { adjacency, seenPairs, ambiguousPairs, invalidTables };
+  return { adjacency, seenPairs, ambiguousPairs, invalidPairs, invalidTables };
 }
 
 export function resolveDirectRelationship(
@@ -81,24 +102,50 @@ export function resolveDirectRelationship(
   toTable: string,
   errorStatus: 400 | 403
 ): Relationship | null {
-  if (!isPolicyIdentifier(fromTable) || !isPolicyIdentifier(toTable) || fromTable === toTable) {
+  if (!isPolicyIdentifier(fromTable) || !isPolicyIdentifier(toTable)) {
     return null;
   }
-  const pair = edgePairKey(fromTable, toTable);
+  const fromKey = canonicalTableName(fromTable);
+  const toKey = canonicalTableName(toTable);
+  if (fromKey === toKey) {
+    return null;
+  }
+  const pair = edgePairKey(fromKey, toKey);
+  if (graph.invalidPairs.has(pair) || graph.ambiguousPairs.has(pair)) {
+    throw new HttpError(errorStatus, AMBIGUOUS_REL_ERROR);
+  }
   const rel = graph.seenPairs.get(pair) ?? null;
   if (!rel) return null;
 
-  if (
-    graph.invalidTables.has(fromTable) ||
-    graph.invalidTables.has(toTable) ||
-    graph.ambiguousPairs.has(pair)
-  ) {
+  if (graph.invalidTables.has(fromKey) || graph.invalidTables.has(toKey)) {
     throw new HttpError(errorStatus, AMBIGUOUS_REL_ERROR);
   }
   return rel;
 }
 
-export function compileRulePredicate(rule: RlsRule, qualifiedTable?: string): string {
+function parseNumericLiteral(value: unknown): string | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : null;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!STRICT_NUMBER_RE.test(trimmed)) return null;
+  if (!Number.isFinite(Number(trimmed))) return null;
+  let normalized = trimmed.replace(/^\+/, "");
+  normalized = normalized.replace(/^(-?)\./, "$10.");
+  normalized = normalized.replace(/^(-?)0+(\d)/, "$1$2");
+  return normalized;
+}
+
+function parseBooleanLiteral(value: unknown): "TRUE" | "FALSE" | null {
+  if (typeof value !== "string") return null;
+  const lower = value.trim().toLowerCase();
+  if (lower === "true") return "TRUE";
+  if (lower === "false") return "FALSE";
+  return null;
+}
+
+export function compileRulePredicate(rule: RlsRule, qualifiedTable?: string, columnType?: string): string {
   if (!rule || typeof rule !== "object") {
     throw new HttpError(403, INVALID_POLICY_ERROR);
   }
@@ -113,16 +160,51 @@ export function compileRulePredicate(rule: RlsRule, qualifiedTable?: string): st
   }
   if (rule.values.length === 0) return "1 = 0";
 
-  const literals = rule.values.map((value) => {
-    if (typeof value === "string") return escapeSqlLiteral(value);
-    if (typeof value === "number" && Number.isFinite(value)) return escapeSqlLiteral(String(value));
+  for (const value of rule.values) {
+    if (typeof value === "string") continue;
+    if (typeof value === "number" && Number.isFinite(value)) continue;
     throw new HttpError(403, INVALID_POLICY_ERROR);
-  });
+  }
 
   const colExpr = qualifiedTable
     ? `${quoteIdent(qualifiedTable)}.${quoteIdent(rule.column)}`
     : quoteIdent(rule.column);
-  return `CAST(${colExpr} AS VARCHAR) ${rule.operator === "neq" ? "NOT IN" : "IN"} (${literals.join(", ")})`;
+  const sqlOp = rule.operator === "neq" ? "NOT IN" : "IN";
+  const normalizedType = columnType?.trim();
+
+  if (normalizedType && (FLOAT_TYPE_RE.test(normalizedType) || EXACT_NUMERIC_TYPE_RE.test(normalizedType))) {
+    const numericLiterals: string[] = [];
+    for (const value of rule.values) {
+      const parsed = parseNumericLiteral(value);
+      if (parsed === null) {
+        if (rule.operator === "neq") throw new HttpError(403, INVALID_POLICY_ERROR);
+        continue;
+      }
+      numericLiterals.push(parsed);
+    }
+    if (numericLiterals.length === 0) return "1 = 0";
+    if (FLOAT_TYPE_RE.test(normalizedType)) {
+      return `(${colExpr} IS NOT NULL AND NOT isnan(${colExpr}) AND NOT isinf(${colExpr}) AND ${colExpr} ${sqlOp} (${numericLiterals.join(", ")}))`;
+    }
+    return `(${colExpr} IS NOT NULL AND ${colExpr} ${sqlOp} (${numericLiterals.join(", ")}))`;
+  }
+
+  if (normalizedType && BOOLEAN_TYPE_RE.test(normalizedType)) {
+    const boolLiterals: ("TRUE" | "FALSE")[] = [];
+    for (const value of rule.values) {
+      const parsed = parseBooleanLiteral(value);
+      if (parsed === null) {
+        if (rule.operator === "neq") throw new HttpError(403, INVALID_POLICY_ERROR);
+        continue;
+      }
+      boolLiterals.push(parsed);
+    }
+    if (boolLiterals.length === 0) return "1 = 0";
+    return `(${colExpr} IS NOT NULL AND ${colExpr} ${sqlOp} (${boolLiterals.join(", ")}))`;
+  }
+
+  const literals = rule.values.map((value) => escapeSqlLiteral(String(value)));
+  return `CAST(${colExpr} AS VARCHAR) ${sqlOp} (${literals.join(", ")})`;
 }
 
 interface ComponentTree {
@@ -137,9 +219,10 @@ interface ComponentTree {
  * edge out of multiple active relationships.
  */
 function buildValidatedComponentTree(graph: PolicyGraph, startTable: string): ComponentTree {
-  const parent = new Map<string, string | null>([[startTable, null]]);
+  const startKey = canonicalTableName(startTable);
+  const parent = new Map<string, string | null>([[startKey, null]]);
   const edgeToParent = new Map<string, Relationship>();
-  const stack = [startTable];
+  const stack = [startKey];
 
   while (stack.length > 0) {
     const current = stack.pop()!;
@@ -169,6 +252,7 @@ function buildValidatedComponentTree(graph: PolicyGraph, startTable: string): Co
 }
 
 interface PolicyTreeNode {
+  tableKey: string;
   tableName: string;
   directRules: RlsRule[];
   children: Map<string, { edge: Relationship; node: PolicyTreeNode }>;
@@ -177,20 +261,21 @@ interface PolicyTreeNode {
 export async function getValidatedTableColumns(
   db: FairBIDatabase,
   tableName: string,
-  colsCache: Map<string, Set<string>>,
+  colsCache: Map<string, Map<string, string>>,
   errorStatus: 400 | 403 = 403
-): Promise<Set<string>> {
+): Promise<Map<string, string>> {
   if (!isPolicyIdentifier(tableName)) {
     throw new HttpError(errorStatus, errorStatus === 403 ? NO_POLICY_ERROR : "Table is unavailable.");
   }
-  const cached = colsCache.get(tableName);
+  const tableKey = canonicalTableName(tableName);
+  const cached = colsCache.get(tableKey);
   if (cached) return cached;
   const cols = await db.describeTable(tableName).catch(() => {
     throw new HttpError(errorStatus, errorStatus === 403 ? NO_POLICY_ERROR : "Table is unavailable.");
   });
-  const set = new Set(cols.map((col) => col.name));
-  colsCache.set(tableName, set);
-  return set;
+  const map = new Map(cols.map((col) => [col.name, col.type]));
+  colsCache.set(tableKey, map);
+  return map;
 }
 
 /**
@@ -209,7 +294,7 @@ export async function composeRowPolicyClause(
   targetTable: string,
   graph: PolicyGraph,
   rlsRules: RlsRule[],
-  colsCache = new Map<string, Set<string>>()
+  colsCache = new Map<string, Map<string, string>>()
 ): Promise<string> {
   if (!Array.isArray(rlsRules) || rlsRules.length === 0) {
     throw new HttpError(403, NO_POLICY_ERROR);
@@ -218,63 +303,67 @@ export async function composeRowPolicyClause(
     throw new HttpError(403, NO_POLICY_ERROR);
   }
 
+  const targetKey = canonicalTableName(targetTable);
   const rulesByTable = new Map<string, RlsRule[]>();
   for (const rule of rlsRules) {
     if (!rule || typeof rule !== "object" || !isPolicyIdentifier(rule.tableName) || !isPolicyIdentifier(rule.column)) {
       throw new HttpError(403, INVALID_POLICY_ERROR);
     }
-    let list = rulesByTable.get(rule.tableName);
+    const tableKey = canonicalTableName(rule.tableName);
+    let list = rulesByTable.get(tableKey);
     if (!list) {
       list = [];
-      rulesByTable.set(rule.tableName, list);
+      rulesByTable.set(tableKey, list);
     }
     list.push(rule);
   }
 
   const root: PolicyTreeNode = {
+    tableKey: targetKey,
     tableName: targetTable,
-    directRules: rulesByTable.get(targetTable) ?? [],
+    directRules: rulesByTable.get(targetKey) ?? [],
     children: new Map(),
   };
 
-  const needsTraversal = [...rulesByTable.keys()].some((table) => table !== targetTable);
+  const needsTraversal = [...rulesByTable.keys()].some((tableKey) => tableKey !== targetKey);
   if (needsTraversal) {
-    const { parent, edgeToParent } = buildValidatedComponentTree(graph, targetTable);
+    const { parent, edgeToParent } = buildValidatedComponentTree(graph, targetKey);
 
-    for (const [policyTable, tableRules] of rulesByTable) {
-      if (policyTable === targetTable) continue;
-      if (!parent.has(policyTable)) {
+    for (const [policyTableKey, tableRules] of rulesByTable) {
+      if (policyTableKey === targetKey) continue;
+      if (!parent.has(policyTableKey)) {
         throw new HttpError(403, NO_POLICY_ERROR);
       }
 
       const pathTables: string[] = [];
-      let cursor: string | null = policyTable;
-      while (cursor !== null && cursor !== targetTable) {
+      let cursor: string | null = policyTableKey;
+      while (cursor !== null && cursor !== targetKey) {
         pathTables.push(cursor);
         cursor = parent.get(cursor) ?? null;
       }
-      if (cursor !== targetTable) {
+      if (cursor !== targetKey) {
         throw new HttpError(403, NO_POLICY_ERROR);
       }
       pathTables.reverse();
 
       let currentNode = root;
-      for (const nextTable of pathTables) {
-        let childEntry = currentNode.children.get(nextTable);
+      for (const nextTableKey of pathTables) {
+        let childEntry = currentNode.children.get(nextTableKey);
         if (!childEntry) {
-          const edge = edgeToParent.get(nextTable);
+          const edge = edgeToParent.get(nextTableKey);
           if (!edge) {
             throw new HttpError(403, AMBIGUOUS_REL_ERROR);
           }
           childEntry = {
             edge,
             node: {
-              tableName: nextTable,
+              tableKey: nextTableKey,
+              tableName: nextTableKey,
               directRules: [],
               children: new Map(),
             },
           };
-          currentNode.children.set(nextTable, childEntry);
+          currentNode.children.set(nextTableKey, childEntry);
         }
         currentNode = childEntry.node;
       }
@@ -290,12 +379,13 @@ export async function composeRowPolicyClause(
       if (!nodeCols.has(rule.column)) {
         throw new HttpError(403, NO_POLICY_ERROR);
       }
-      clauses.push(compileRulePredicate(rule, node.tableName));
+      clauses.push(compileRulePredicate(rule, node.tableName, nodeCols.get(rule.column)));
     }
 
     for (const { edge, node: childNode } of node.children.values()) {
-      const localCol = edge.fromTable === node.tableName ? edge.fromColumn : edge.toColumn;
-      const foreignCol = edge.fromTable === node.tableName ? edge.toColumn : edge.fromColumn;
+      const fromIsNode = canonicalTableName(edge.fromTable) === node.tableKey;
+      const localCol = fromIsNode ? edge.fromColumn : edge.toColumn;
+      const foreignCol = fromIsNode ? edge.toColumn : edge.fromColumn;
       const childCols = await getValidatedTableColumns(db, childNode.tableName, colsCache, 403);
 
       if (!nodeCols.has(localCol) || !childCols.has(foreignCol)) {

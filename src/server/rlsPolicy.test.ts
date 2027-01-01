@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { createFairBIServer } from "./index";
-import { compileRulePredicate, isPolicyIdentifier } from "./engine/rowPolicy";
+import { buildPolicyGraph, compileRulePredicate, isPolicyIdentifier, resolveDirectRelationship } from "./engine/rowPolicy";
 import type { Report, RlsRule, VisualConfig } from "@shared/types";
 
 const randomToken = () => randomBytes(32).toString("hex");
@@ -576,6 +576,205 @@ describe("Conjunctive RLS across semantic relationships", () => {
     );
     expect((await post("/api/visuals/query", { visual: accountsTableVisual }, chainViewerToken)).status).toBe(403);
     expect((await post("/api/slicers/values", { tableName: "accounts", column: "label" }, chainViewerToken)).status).toBe(403);
+
+    // 10. Case-variant duplicate relationship must NOT allow split-row bypass
+    await resetRelationships();
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_case_dup', 'catalog_items', 'item_id', 'ITEM_GRANTS', 'item_id', 'many-to-one', TRUE)"
+    );
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([
+        { tableName: "item_grants", column: "region", operator: "eq", values: ["EU"] },
+        { tableName: "ITEM_GRANTS", column: "segment", operator: "eq", values: ["Enterprise"] },
+      ]),
+      roleRel,
+    ]);
+    await assertAllBlocked();
+
+    // 11. Case-variant rules with a single valid relationship combine conjunctively on the same row
+    await resetRelationships();
+    const caseConjRes = await post("/api/visuals/query", { visual: itemsTableVisual }, relViewerToken);
+    expect(caseConjRes.status).toBe(200);
+    expect((await caseConjRes.json()).rows).toEqual([{ item_id: "I2", name: "Authorized Combo", amount: "25" }]);
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [JSON.stringify(relRules), roleRel]);
+
+    // 12. Case-variant self-referencing relationship
+    await resetRelationships();
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_case_self', 'catalog_items', 'item_id', 'CATALOG_ITEMS', 'item_id', 'one-to-one', TRUE)"
+    );
+    await assertAllBlocked();
+
+    // 13. Case-variant cycle
+    await resetRelationships();
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_case_cycle', 'item_grants', 'item_id', 'CATALOG_ITEMS', 'item_id', 'one-to-many', TRUE)"
+    );
+    await assertAllBlocked();
+
+    // 14. Diamond graph fails closed, while cycle in an unrelated disconnected component does not block valid component
+    await resetRelationships();
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_disconn_1', 'unlinked_table', 'id', 'unlinked_b', 'id', 'many-to-one', TRUE)"
+    );
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_disconn_2', 'unlinked_b', 'id', 'unlinked_c', 'id', 'many-to-one', TRUE)"
+    );
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_disconn_3', 'unlinked_c', 'id', 'unlinked_table', 'id', 'many-to-one', TRUE)"
+    );
+    expect((await post("/api/visuals/query", { visual: itemsTableVisual }, relViewerToken)).status).toBe(200);
+
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_diamond_1', 'catalog_items', 'item_id', 'unlinked_table', 'id', 'many-to-one', TRUE)"
+    );
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_diamond_2', 'unlinked_table', 'id', 'item_grants', 'item_id', 'many-to-one', TRUE)"
+    );
+    await assertAllBlocked();
+  });
+
+  test("enforces typed neq/eq semantics for DOUBLE, DECIMAL, BOOLEAN, NULL join keys, and invalid cross-filter edges", async () => {
+    // Create tables with DOUBLE (including NULL/NaN/Infinity), DECIMAL, BOOLEAN, and NULL join keys
+    await app.db.query(`
+      CREATE OR REPLACE TABLE typed_metrics (
+        metric_id VARCHAR,
+        score DOUBLE,
+        budget DECIMAL(18, 2),
+        active BOOLEAN
+      );
+      INSERT INTO typed_metrics VALUES
+        ('M1', 10.0, 100.00, TRUE),
+        ('M2', 20.5, 250.50, FALSE),
+        ('M3', NULL, NULL, NULL),
+        ('M4', CAST('NaN' AS DOUBLE), 300.00, TRUE),
+        ('M5', CAST('Infinity' AS DOUBLE), 400.00, FALSE);
+
+      CREATE OR REPLACE TABLE null_key_parent (
+        parent_id VARCHAR,
+        label VARCHAR
+      );
+      INSERT INTO null_key_parent VALUES
+        ('K1', 'Allowed Parent'),
+        ('K2', 'Denied Parent'),
+        (NULL, 'Null Key Parent');
+
+      CREATE OR REPLACE TABLE null_key_grants (
+        parent_id VARCHAR,
+        status VARCHAR
+      );
+      INSERT INTO null_key_grants VALUES
+        ('K1', 'open'),
+        ('K2', 'blocked'),
+        (NULL, 'open');
+    `);
+
+    const metricsVisual: VisualConfig = {
+      id: "vis_metrics_table",
+      pageId: "pg_rel",
+      title: "Typed Metrics",
+      type: "table",
+      tableName: "typed_metrics",
+      xField: "metric_id",
+      sortBy: "x_asc",
+      yFields: [],
+      x: 0,
+      y: 0,
+      w: 6,
+      h: 4,
+    };
+
+    // DOUBLE neq:[10] must exclude 10.0, NULL, NaN, and Infinity (no '10.0' != '10' bypass!)
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([{ tableName: "typed_metrics", column: "score", operator: "neq", values: [10] }]),
+      roleRel,
+    ]);
+    const dblNeq = await post("/api/visuals/query", { visual: metricsVisual }, relViewerToken);
+    expect(dblNeq.status).toBe(200);
+    expect((await dblNeq.json()).rows.map((r: Record<string, unknown>) => r.metric_id)).toEqual(["M2"]);
+
+    // DOUBLE eq:[10] must match 10.0 (not drop authorized rows)
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([{ tableName: "typed_metrics", column: "score", operator: "eq", values: [10] }]),
+      roleRel,
+    ]);
+    const dblEq = await post("/api/visuals/query", { visual: metricsVisual }, relViewerToken);
+    expect(dblEq.status).toBe(200);
+    expect((await dblEq.json()).rows.map((r: Record<string, unknown>) => r.metric_id)).toEqual(["M1"]);
+
+    // DECIMAL neq:["100"] must exclude 100.00 and NULL
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([{ tableName: "typed_metrics", column: "budget", operator: "neq", values: ["100"] }]),
+      roleRel,
+    ]);
+    const decNeq = await post("/api/visuals/query", { visual: metricsVisual }, relViewerToken);
+    expect(decNeq.status).toBe(200);
+    expect((await decNeq.json()).rows.map((r: Record<string, unknown>) => r.metric_id)).toEqual(["M2", "M4", "M5"]);
+
+    // BOOLEAN neq:["TRUE"] (case-insensitive) must exclude TRUE and NULL
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([{ tableName: "typed_metrics", column: "active", operator: "neq", values: ["TRUE"] }]),
+      roleRel,
+    ]);
+    const boolNeq = await post("/api/visuals/query", { visual: metricsVisual }, relViewerToken);
+    expect(boolNeq.status).toBe(200);
+    expect((await boolNeq.json()).rows.map((r: Record<string, unknown>) => r.metric_id)).toEqual(["M2", "M5"]);
+
+    // Invalid non-numeric neq literal on numeric column fails closed with 403
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([{ tableName: "typed_metrics", column: "score", operator: "neq", values: ["10,000"] }]),
+      roleRel,
+    ]);
+    expect((await post("/api/visuals/query", { visual: metricsVisual }, relViewerToken)).status).toBe(403);
+
+    // NULL join keys under related neq rule must never leak NULL-key rows
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_null_keys', 'null_key_parent', 'parent_id', 'null_key_grants', 'parent_id', 'many-to-one', TRUE)"
+    );
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([{ tableName: "null_key_grants", column: "status", operator: "neq", values: ["blocked"] }]),
+      roleRel,
+    ]);
+    const nullKeyRes = await post(
+      "/api/visuals/query",
+      { visual: { ...metricsVisual, tableName: "null_key_parent", xField: "label" } },
+      relViewerToken
+    );
+    expect(nullKeyRes.status).toBe(200);
+    expect((await nullKeyRes.json()).rows).toEqual([{ parent_id: "K1", label: "Allowed Parent" }]);
+
+    // Cross-filter over an invalid-only active relationship fails closed instead of falling through
+    await resetRelationships();
+    await app.db.metadataExec("DELETE FROM _bi_relationships WHERE id = 'rel_items_grants'");
+    await app.db.metadataExec(
+      "INSERT INTO _bi_relationships VALUES ('rel_invalid_only', 'catalog_items', 'item_id', 'item_grants', 'item_id', 'many-to-many', TRUE)"
+    );
+    await app.db.metadataExec("UPDATE _bi_rls_roles SET rules_json = ? WHERE id = ?", [
+      JSON.stringify([{ tableName: "catalog_items", column: "item_id", operator: "eq", values: ["I2"] }]),
+      roleRel,
+    ]);
+    const badCrossRls = await post(
+      "/api/visuals/query",
+      {
+        visual: itemsTableVisual,
+        filters: [{ tableName: "item_grants", column: "region", values: ["EU"] }],
+      },
+      relViewerToken
+    );
+    expect(badCrossRls.status).toBe(403);
+    const badCrossAdmin = await post(
+      "/api/visuals/query",
+      {
+        visual: itemsTableVisual,
+        filters: [{ tableName: "item_grants", column: "region", values: ["EU"] }],
+      },
+      apiToken
+    );
+    expect(badCrossAdmin.status).toBe(400);
+
+    // Invalid slicer column returns 403 under RLS / 400 for admin instead of 500
+    expect((await post("/api/slicers/values", { tableName: "catalog_items", column: "no_such_col" }, relViewerToken)).status).toBe(403);
+    expect((await post("/api/slicers/values", { tableName: "catalog_items", column: "no_such_col" }, apiToken)).status).toBe(400);
   });
 });
 
@@ -589,8 +788,27 @@ test("row policy identifier and predicate helpers fail closed on invalid inputs"
     .toBe(`CAST("t"."c" AS VARCHAR) IN ('a''b')`);
   expect(compileRulePredicate({ tableName: "t", column: "c", operator: "neq", values: [] }, "t"))
     .toBe("1 = 0");
+  expect(compileRulePredicate({ tableName: "t", column: "n", operator: "neq", values: [10] }, "t", "DOUBLE"))
+    .toBe(`("t"."n" IS NOT NULL AND NOT isnan("t"."n") AND NOT isinf("t"."n") AND "t"."n" NOT IN (10))`);
+  expect(compileRulePredicate({ tableName: "t", column: "b", operator: "neq", values: ["TRUE"] }, "t", "BOOLEAN"))
+    .toBe(`("t"."b" IS NOT NULL AND "t"."b" NOT IN (TRUE))`);
+  expect(() => compileRulePredicate({ tableName: "t", column: "n", operator: "neq", values: ["bad"] }, "t", "DOUBLE")).toThrow();
+  expect(() => compileRulePredicate({ tableName: "t", column: "b", operator: "neq", values: ["yes"] }, "t", "BOOLEAN")).toThrow();
   expect(() => compileRulePredicate({ tableName: "_bi_rls_roles", column: "c", operator: "eq", values: ["x"] })).toThrow();
   expect(() => compileRulePredicate({ tableName: "t", column: "c", operator: "like" as "eq", values: ["x"] })).toThrow();
   expect(() => compileRulePredicate({ tableName: "t", column: "c", operator: "eq", values: [Number.NaN] })).toThrow();
   expect(() => compileRulePredicate({ tableName: "t", column: "c", operator: "eq", values: [null as unknown as string] })).toThrow();
+
+  const invalidOnlyGraph = buildPolicyGraph([
+    {
+      id: "rel_bad",
+      fromTable: "catalog_items",
+      fromColumn: "item_id",
+      toTable: "item_grants",
+      toColumn: "item_id",
+      cardinality: "many-to-many" as "many-to-one",
+      active: true,
+    },
+  ]);
+  expect(() => resolveDirectRelationship(invalidOnlyGraph, "catalog_items", "ITEM_GRANTS", 403)).toThrow();
 });

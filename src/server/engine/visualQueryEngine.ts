@@ -2,6 +2,7 @@ import { FairBIDatabase, escapeSqlLiteral, quoteIdent } from "../db/duckdb";
 import { compileDuckDbMeasure, evalTsMeasure } from "./measureExpression";
 import {
   buildPolicyGraph,
+  canonicalTableName,
   composeRowPolicyClause,
   getValidatedTableColumns,
   isPolicyIdentifier,
@@ -113,12 +114,13 @@ export class VisualQueryEngine {
     relationships: Relationship[],
     excludeVisualId?: string,
     rlsRules?: RlsRule[]
-  ): Promise<{ whereSql: string; applied: ActiveFilter[] }> {
-    const colsCache = new Map<string, Set<string>>();
+  ): Promise<{ whereSql: string; applied: ActiveFilter[]; targetCols: Map<string, string> }> {
+    const colsCache = new Map<string, Map<string, string>>();
+    const targetKey = canonicalTableName(targetTable);
     const targetCols = rlsRules
       ? await getValidatedTableColumns(this.db, targetTable, colsCache, 403)
-      : new Set((await this.db.describeTable(targetTable)).map((column) => column.name));
-    if (!rlsRules) colsCache.set(targetTable, targetCols);
+      : new Map((await this.db.describeTable(targetTable)).map((column) => [column.name, column.type]));
+    if (!rlsRules) colsCache.set(targetKey, targetCols);
 
     const policyGraph = buildPolicyGraph(relationships);
     const clauses: string[] = [];
@@ -137,7 +139,7 @@ export class VisualQueryEngine {
       const literals = f.values.map((v) => escapeSqlLiteral(String(v))).join(", ");
 
       // 1. Direct filter on same table
-      if (f.tableName === targetTable && targetCols.has(f.column)) {
+      if (canonicalTableName(f.tableName) === targetKey && targetCols.has(f.column)) {
         clauses.push(`CAST(${qTarget}.${quoteIdent(f.column)} AS VARCHAR) IN (${literals})`);
         applied.push(f);
         continue;
@@ -146,8 +148,9 @@ export class VisualQueryEngine {
       // 2. Relationship propagation (Power BI cross-filtering across model!)
       const rel = resolveDirectRelationship(policyGraph, targetTable, f.tableName, rlsRules ? 403 : 400);
       if (rel) {
-        const localCol = rel.fromTable === targetTable ? rel.fromColumn : rel.toColumn;
-        const foreignCol = rel.fromTable === targetTable ? rel.toColumn : rel.fromColumn;
+        const fromIsTarget = canonicalTableName(rel.fromTable) === targetKey;
+        const localCol = fromIsTarget ? rel.fromColumn : rel.toColumn;
+        const foreignCol = fromIsTarget ? rel.toColumn : rel.fromColumn;
         const foreignCols = await getValidatedTableColumns(
           this.db,
           f.tableName,
@@ -179,6 +182,7 @@ export class VisualQueryEngine {
     return {
       whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
       applied,
+      targetCols,
     };
   }
 
@@ -404,7 +408,10 @@ export class VisualQueryEngine {
     const qTable = quoteIdent(tableName);
     const qCol = quoteIdent(column);
     const { relationships } = await this.loadModelContext();
-    const { whereSql } = await this.buildWhereClause(tableName, [], relationships, undefined, rlsRules);
+    const { whereSql, targetCols } = await this.buildWhereClause(tableName, [], relationships, undefined, rlsRules);
+    if (!targetCols.has(column)) {
+      throw new HttpError(rlsRules ? 403 : 400, "Invalid slicer column.");
+    }
     const colExpr = `${qTable}.${qCol}`;
     const extraWhere = whereSql ? `${whereSql} AND ${colExpr} IS NOT NULL` : `WHERE ${colExpr} IS NOT NULL`;
     const rows = await this.db.query<{ val: string | number }>(
