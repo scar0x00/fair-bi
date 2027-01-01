@@ -2,12 +2,34 @@ import { DataFrame, dateHelpers, mathHelpers, parseCsvText, type QueryContext, t
 
 // These globals are supplied only inside the QuickJS runtime.
 declare const fairBiCall: (action: string, input: string) => Promise<string>;
+declare const fairBiLog: ((line: string) => void) | undefined;
 declare const fairBiParams: string;
 
+const MAX_LOG_ENTRIES = 100;
+const MAX_LOG_LINE_LENGTH = 1024;
+
+function formatLogArg(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return "[unprintable]";
+  }
+}
+
 export async function run(load: () => Promise<{ default?: unknown; query?: unknown }>) {
+  const emitLog = typeof fairBiLog === "function" ? fairBiLog : null;
+  try {
+    delete (globalThis as Record<string, unknown>).fairBiLog;
+  } catch {
+    // Ignore if global property is non-configurable.
+  }
+
   const logs: string[] = [];
   const log = (...args: unknown[]) => {
-    if (logs.length < 100) logs.push(args.map((value) => String(value)).join(" ").slice(0, 1024));
+    if (logs.length >= MAX_LOG_ENTRIES) return;
+    const line = args.map(formatLogArg).join(" ").slice(0, MAX_LOG_LINE_LENGTH);
+    logs.push(line);
+    if (emitLog) emitLog(line);
   };
   globalThis.console = { log, warn: log, error: log } as Console;
 
