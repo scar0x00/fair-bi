@@ -1,5 +1,13 @@
 import { FairBIDatabase, escapeSqlLiteral, quoteIdent } from "../db/duckdb";
 import { compileDuckDbMeasure, evalTsMeasure } from "./measureExpression";
+import {
+  buildPolicyGraph,
+  canonicalTableName,
+  composeRowPolicyClause,
+  getValidatedTableColumns,
+  isPolicyIdentifier,
+  resolveDirectRelationship,
+} from "./rowPolicy";
 import { HttpError } from "../httpError";
 import type {
   ActiveFilter,
@@ -106,66 +114,59 @@ export class VisualQueryEngine {
     relationships: Relationship[],
     excludeVisualId?: string,
     rlsRules?: RlsRule[]
-  ): Promise<{ whereSql: string; applied: ActiveFilter[] }> {
-    const columns = await this.db.describeTable(targetTable).catch((error) => {
-      if (rlsRules) throw new HttpError(403, "No row policy covers this table.");
-      throw error;
-    });
-    const targetCols = new Set(columns.map((column) => column.name));
+  ): Promise<{ whereSql: string; applied: ActiveFilter[]; targetCols: Map<string, string> }> {
+    const colsCache = new Map<string, Map<string, string>>();
+    const targetKey = canonicalTableName(targetTable);
+    const targetCols = rlsRules
+      ? await getValidatedTableColumns(this.db, targetTable, colsCache, 403)
+      : new Map((await this.db.describeTable(targetTable)).map((column) => [column.name, column.type]));
+    if (!rlsRules) colsCache.set(targetKey, targetCols);
+
+    const policyGraph = buildPolicyGraph(relationships);
     const clauses: string[] = [];
     const applied: ActiveFilter[] = [];
+    const qTarget = quoteIdent(targetTable);
 
     if (rlsRules) {
-      if (!rlsRules.length) throw new HttpError(403, "No row policy covers this table.");
-      for (const rule of rlsRules) {
-        if (rule.tableName === targetTable && targetCols.has(rule.column)) {
-          clauses.push(this.rulePredicate(rule));
-          continue;
-        }
-        const rel = relationships.find((r) =>
-          (r.fromTable === targetTable && r.toTable === rule.tableName) ||
-          (r.toTable === targetTable && r.fromTable === rule.tableName));
-        if (!rel) throw new HttpError(403, "No row policy covers this table.");
-        const localCol = rel.fromTable === targetTable ? rel.fromColumn : rel.toColumn;
-        const foreignCol = rel.fromTable === targetTable ? rel.toColumn : rel.fromColumn;
-        const foreign = await this.db.describeTable(rule.tableName).catch(() => []);
-        if (!targetCols.has(localCol) || !foreign.some((col) => col.name === foreignCol) ||
-            !foreign.some((col) => col.name === rule.column)) {
-          throw new HttpError(403, "No row policy covers this table.");
-        }
-        clauses.push(
-          `${quoteIdent(localCol)} IN (SELECT ${quoteIdent(foreignCol)} FROM ${quoteIdent(rule.tableName)} WHERE ${this.rulePredicate(rule)})`
-        );
-      }
+      const policyClause = await composeRowPolicyClause(this.db, targetTable, policyGraph, rlsRules, colsCache);
+      clauses.push(`(${policyClause})`);
     }
 
     for (const f of filters) {
       if (!f.values || f.values.length === 0) continue;
       if (excludeVisualId && f.sourceVisualId === excludeVisualId) continue;
 
-      const valueList = f.values.map(escapeSqlLiteral).join(", ");
+      const literals = f.values.map((v) => escapeSqlLiteral(String(v))).join(", ");
 
       // 1. Direct filter on same table
-      if (f.tableName === targetTable && targetCols.has(f.column)) {
-        clauses.push(`CAST(${quoteIdent(f.column)} AS VARCHAR) IN (${f.values.map((v) => escapeSqlLiteral(String(v))).join(", ")})`);
+      if (canonicalTableName(f.tableName) === targetKey && targetCols.has(f.column)) {
+        clauses.push(`CAST(${qTarget}.${quoteIdent(f.column)} AS VARCHAR) IN (${literals})`);
         applied.push(f);
         continue;
       }
 
       // 2. Relationship propagation (Power BI cross-filtering across model!)
-      const rel = relationships.find(
-        (r) =>
-          (r.fromTable === targetTable && r.toTable === f.tableName) ||
-          (r.toTable === targetTable && r.fromTable === f.tableName)
-      );
+      const rel = resolveDirectRelationship(policyGraph, targetTable, f.tableName, rlsRules ? 403 : 400);
       if (rel) {
-        const localCol = rel.fromTable === targetTable ? rel.fromColumn : rel.toColumn;
-        const foreignCol = rel.fromTable === targetTable ? rel.toColumn : rel.fromColumn;
+        const fromIsTarget = canonicalTableName(rel.fromTable) === targetKey;
+        const localCol = fromIsTarget ? rel.fromColumn : rel.toColumn;
+        const foreignCol = fromIsTarget ? rel.toColumn : rel.fromColumn;
+        const foreignCols = await getValidatedTableColumns(
+          this.db,
+          f.tableName,
+          colsCache,
+          rlsRules ? 403 : 400
+        );
+        if (!targetCols.has(localCol) || !foreignCols.has(foreignCol) || !foreignCols.has(f.column)) {
+          throw new HttpError(rlsRules ? 403 : 400, "Ambiguous or invalid relationship mapping.");
+        }
+        const qForeign = quoteIdent(f.tableName);
+        const filterPred = `CAST(${qForeign}.${quoteIdent(f.column)} AS VARCHAR) IN (${literals})`;
         const sourceWhere = rlsRules
-          ? (await this.buildWhereClause(f.tableName, [], relationships, undefined, rlsRules)).whereSql + " AND"
-          : "WHERE";
+          ? `WHERE (${await composeRowPolicyClause(this.db, f.tableName, policyGraph, rlsRules, colsCache)}) AND ${filterPred}`
+          : `WHERE ${filterPred}`;
         clauses.push(
-          `${quoteIdent(localCol)} IN (SELECT ${quoteIdent(foreignCol)} FROM ${quoteIdent(f.tableName)} ${sourceWhere} CAST(${quoteIdent(f.column)} AS VARCHAR) IN (${f.values.map((v) => escapeSqlLiteral(String(v))).join(", ")}))`
+          `${qTarget}.${quoteIdent(localCol)} IN (SELECT ${qForeign}.${quoteIdent(foreignCol)} FROM ${qForeign} ${sourceWhere})`
         );
         applied.push(f);
         continue;
@@ -173,7 +174,7 @@ export class VisualQueryEngine {
 
       // 3. Shared dimension column fallback (e.g. `month`, `region`, `category` present on both tables)
       if (targetCols.has(f.column)) {
-        clauses.push(`CAST(${quoteIdent(f.column)} AS VARCHAR) IN (${valueList.includes("'") ? valueList : f.values.map((v) => escapeSqlLiteral(String(v))).join(", ")})`);
+        clauses.push(`CAST(${qTarget}.${quoteIdent(f.column)} AS VARCHAR) IN (${literals})`);
         applied.push(f);
       }
     }
@@ -181,14 +182,8 @@ export class VisualQueryEngine {
     return {
       whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
       applied,
+      targetCols,
     };
-  }
-
-  private rulePredicate(rule: RlsRule) {
-    if (!rule.values?.length) return "1 = 0";
-    if (!["eq", "in", "neq"].includes(rule.operator)) throw new HttpError(403, "Invalid row policy.");
-    const values = rule.values.map((value) => escapeSqlLiteral(String(value))).join(", ");
-    return `CAST(${quoteIdent(rule.column)} AS VARCHAR) ${rule.operator === "neq" ? "NOT IN" : "IN"} (${values})`;
   }
 
   async runVisualQuery(
@@ -407,13 +402,20 @@ export class VisualQueryEngine {
   }
 
   async getSlicerValues(tableName: string, column: string, rlsRules?: RlsRule[]): Promise<(string | number)[]> {
+    if (rlsRules && (!isPolicyIdentifier(tableName) || !isPolicyIdentifier(column))) {
+      throw new HttpError(403, "No row policy covers this table.");
+    }
     const qTable = quoteIdent(tableName);
     const qCol = quoteIdent(column);
     const { relationships } = await this.loadModelContext();
-    const { whereSql } = await this.buildWhereClause(tableName, [], relationships, undefined, rlsRules);
-    const extraWhere = whereSql ? `${whereSql} AND ${qCol} IS NOT NULL` : `WHERE ${qCol} IS NOT NULL`;
+    const { whereSql, targetCols } = await this.buildWhereClause(tableName, [], relationships, undefined, rlsRules);
+    if (!targetCols.has(column)) {
+      throw new HttpError(rlsRules ? 403 : 400, "Invalid slicer column.");
+    }
+    const colExpr = `${qTable}.${qCol}`;
+    const extraWhere = whereSql ? `${whereSql} AND ${colExpr} IS NOT NULL` : `WHERE ${colExpr} IS NOT NULL`;
     const rows = await this.db.query<{ val: string | number }>(
-      `SELECT DISTINCT ${qCol} AS val FROM ${qTable} ${extraWhere} ORDER BY val ASC LIMIT 80`
+      `SELECT DISTINCT ${colExpr} AS val FROM ${qTable} ${extraWhere} ORDER BY val ASC LIMIT 80`
     );
     return rows.map((r) => r.val);
   }
