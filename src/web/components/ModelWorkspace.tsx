@@ -2,6 +2,12 @@ import { useEffect, useState } from "react";
 import { BarChart3, Calculator, Code2, Database, GitBranch, KeyRound, Network, Plus, Trash2 } from "lucide-react";
 import type { DatasetTable, LineageGraph, Measure, NumberFormat, Relationship } from "@shared/types";
 import { api } from "@web/lib/api";
+import { errorMessage } from "@web/lib/errors";
+import {
+  defaultMeasureExpression,
+  measureExpressionForKindChange,
+  measureExpressionPlaceholder,
+} from "./modelWorkspaceState";
 
 interface ModelWorkspaceProps {
   datasets: DatasetTable[];
@@ -39,8 +45,10 @@ export function ModelWorkspace({
   const [msrName, setMsrName] = useState("");
   const [msrTable, setMsrTable] = useState("");
   const [msrKind, setMsrKind] = useState<"ts" | "duckdb">("ts");
-  const [msrExpr, setMsrExpr] = useState(`(sum("profit") / Math.max(1, sum("revenue"))) * 100`);
+  const [msrExpr, setMsrExpr] = useState(() => defaultMeasureExpression("ts"));
   const [msrFormat, setMsrFormat] = useState<NumberFormat>("percent");
+  const [linkingRelationship, setLinkingRelationship] = useState(false);
+  const [savingMeasure, setSavingMeasure] = useState(false);
 
   useEffect(() => {
     api
@@ -74,44 +82,66 @@ export function ModelWorkspace({
   }, [datasets]);
 
   const handleAddRelationship = async () => {
-    if (!fromTable || !fromCol || !toTable || !toCol) return;
-    await api.createRelationship({
-      fromTable,
-      fromColumn: fromCol,
-      toTable,
-      toColumn: toCol,
-      cardinality,
-      active: true,
-    });
-    onModelChanged();
-    onNotify(`Linked ${fromTable}.${fromCol} → ${toTable}.${toCol}`);
+    if (linkingRelationship || !fromTable || !fromCol || !toTable || !toCol) return;
+    setLinkingRelationship(true);
+    try {
+      await api.createRelationship({
+        fromTable,
+        fromColumn: fromCol,
+        toTable,
+        toColumn: toCol,
+        cardinality,
+        active: true,
+      });
+      onModelChanged();
+      onNotify(`Linked ${fromTable}.${fromCol} → ${toTable}.${toCol}`);
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to create relationship"));
+    } finally {
+      setLinkingRelationship(false);
+    }
   };
 
   const handleDeleteRelationship = async (id: string) => {
-    await api.deleteRelationship(id);
-    onModelChanged();
-    onNotify("Removed relationship");
+    try {
+      await api.deleteRelationship(id);
+      onModelChanged();
+      onNotify("Removed relationship");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to delete relationship"));
+    }
   };
 
   const handleAddMeasure = async () => {
-    if (!msrName.trim() || !msrTable || !msrExpr.trim()) return;
-    await api.createMeasure({
-      name: msrName.trim(),
-      tableName: msrTable,
-      kind: msrKind,
-      expression: msrExpr.trim(),
-      format: msrFormat,
-      description: `Custom ${msrKind.toUpperCase()} measure`,
-    });
-    setMsrName("");
-    onModelChanged();
-    onNotify(`Created measure "${msrName.trim()}"`);
+    if (savingMeasure || !msrName.trim() || !msrTable || !msrExpr.trim()) return;
+    setSavingMeasure(true);
+    try {
+      await api.createMeasure({
+        name: msrName.trim(),
+        tableName: msrTable,
+        kind: msrKind,
+        expression: msrExpr.trim(),
+        format: msrFormat,
+        description: `Custom ${msrKind.toUpperCase()} measure`,
+      });
+      setMsrName("");
+      onModelChanged();
+      onNotify(`Created measure "${msrName.trim()}"`);
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to create measure"));
+    } finally {
+      setSavingMeasure(false);
+    }
   };
 
   const handleDeleteMeasure = async (id: string) => {
-    await api.deleteMeasure(id);
-    onModelChanged();
-    onNotify("Deleted measure");
+    try {
+      await api.deleteMeasure(id);
+      onModelChanged();
+      onNotify("Deleted measure");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to delete measure"));
+    }
   };
 
   const CARD_W = 240;
@@ -223,10 +253,11 @@ export function ModelWorkspace({
               </select>
               <button
                 type="button"
+                disabled={linkingRelationship}
                 onClick={handleAddRelationship}
-                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3 py-1 font-semibold text-white hover:bg-[#163300]"
+                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3 py-1 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
               >
-                <Plus className="h-3.5 w-3.5" /> Link
+                <Plus className="h-3.5 w-3.5" /> {linkingRelationship ? "Linking..." : "Link"}
               </button>
             </div>
           ) : (
@@ -442,7 +473,11 @@ export function ModelWorkspace({
           <div className="grid grid-cols-2 gap-2">
             <select
               value={msrKind}
-              onChange={(e) => setMsrKind(e.target.value as "ts" | "duckdb")}
+              onChange={(e) => {
+                const nextKind = e.target.value as "ts" | "duckdb";
+                setMsrExpr((current) => measureExpressionForKindChange(current, msrKind, nextKind));
+                setMsrKind(nextKind);
+              }}
               className="rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5 font-medium"
             >
               <option value="ts">TypeScript Expression</option>
@@ -464,16 +499,17 @@ export function ModelWorkspace({
             value={msrExpr}
             onChange={(e) => setMsrExpr(e.target.value)}
             rows={2}
-            placeholder='sum("profit") / sum("revenue") * 100'
+            placeholder={measureExpressionPlaceholder(msrKind)}
             className="w-full rounded-xl border border-[#E4E8E0] bg-white p-2.5 font-mono-code text-[11px] focus:border-[#163300] focus:outline-none"
           />
 
           <button
             type="button"
+            disabled={savingMeasure}
             onClick={handleAddMeasure}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-full bg-[#9FE870] py-1.5 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D]"
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-full bg-[#9FE870] py-1.5 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
           >
-            <Plus className="h-3.5 w-3.5" /> Add Measure
+            <Plus className="h-3.5 w-3.5" /> {savingMeasure ? "Adding..." : "Add Measure"}
           </button>
         </div>
 

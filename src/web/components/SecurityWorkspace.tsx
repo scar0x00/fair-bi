@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Code, Copy, ExternalLink, Eye, Lock, Plus, Share2, Shield, Trash2 } from "lucide-react";
 import type { DatasetTable, EmbedLink, Report, RlsRole, RlsRule } from "@shared/types";
 import { api } from "@web/lib/api";
+import { errorMessage } from "@web/lib/errors";
 
 interface SecurityWorkspaceProps {
   datasets: DatasetTable[];
@@ -24,6 +25,8 @@ export function SecurityWorkspace({
 }: SecurityWorkspaceProps) {
   const [embeds, setEmbeds] = useState<EmbedLink[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [creatingRole, setCreatingRole] = useState(false);
+  const [creatingEmbed, setCreatingEmbed] = useState(false);
 
   // New Role form
   const [roleName, setRoleName] = useState("");
@@ -53,35 +56,75 @@ export function SecurityWorkspace({
   }, [reports, embReportId]);
 
   const handleCreateRole = async () => {
-    if (!roleName.trim()) return;
+    if (creatingRole || !roleName.trim()) return;
+    setCreatingRole(true);
     const values = ruleVals
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    await api.createRole({
-      name: roleName.trim(),
-      permission: rolePerm,
-      description: `RLS rule: ${ruleTable}.${ruleCol} ${ruleOp} (${values.join(", ")})`,
-      rules: values.length > 0 ? [{ tableName: ruleTable, column: ruleCol, operator: ruleOp, values }] : [],
-    });
-    setRoleName("");
-    onSecurityChanged();
-    onNotify(`Created RLS role "${roleName.trim()}"`);
+    try {
+      await api.createRole({
+        name: roleName.trim(),
+        permission: rolePerm,
+        description: `RLS rule: ${ruleTable}.${ruleCol} ${ruleOp} (${values.join(", ")})`,
+        rules: values.length > 0 ? [{ tableName: ruleTable, column: ruleCol, operator: ruleOp, values }] : [],
+      });
+      setRoleName("");
+      onSecurityChanged();
+      onNotify(`Created RLS role "${roleName.trim()}"`);
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to create role"));
+    } finally {
+      setCreatingRole(false);
+    }
   };
 
   const handleCreateEmbed = async () => {
-    if (!embReportId) return;
+    if (creatingEmbed || !embReportId) return;
+    setCreatingEmbed(true);
     const rpt = reports.find((r) => r.id === embReportId);
-    await api.createEmbed({
-      name: embName.trim() || `${rpt?.name ?? "Report"} Embed`,
-      reportId: embReportId,
-      roleId: embRoleId || null,
-      allowFilters: true,
-      expiresInDays: Number(embDays) > 0 ? Number(embDays) : null,
-    });
-    setEmbName("");
-    await loadEmbeds();
-    onNotify("Created signed embed link");
+    try {
+      await api.createEmbed({
+        name: embName.trim() || `${rpt?.name ?? "Report"} Embed`,
+        reportId: embReportId,
+        roleId: embRoleId || null,
+        allowFilters: true,
+        expiresInDays: Number(embDays) > 0 ? Number(embDays) : null,
+      });
+      setEmbName("");
+      try {
+        await loadEmbeds();
+      } catch {
+        // The embed was created; a list refresh failure should not imply creation failed.
+      }
+      onNotify("Created signed embed link");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to create embed link"));
+    } finally {
+      setCreatingEmbed(false);
+    }
+  };
+
+  const handleDeleteRole = async (role: RlsRole) => {
+    try {
+      await api.deleteRole(role.id);
+      if (activeRoleId === role.id) onSelectPreviewRole(null);
+      onSecurityChanged();
+      onNotify("Deleted role");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to delete role"));
+    }
+  };
+
+  const handleDeleteEmbed = async (id: string) => {
+    try {
+      await api.deleteEmbed(id);
+      // The embed was revoked; a list refresh failure should not imply revocation failed.
+      await loadEmbeds().catch(() => {});
+      onNotify("Revoked embed link");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to revoke embed link"));
+    }
   };
 
   const copyText = (key: string, text: string) => {
@@ -182,10 +225,11 @@ export function SecurityWorkspace({
             />
             <button
               type="button"
+              disabled={creatingRole}
               onClick={handleCreateRole}
-              className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300]"
+              className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
             >
-              <Plus className="h-3.5 w-3.5" /> Add Role
+              <Plus className="h-3.5 w-3.5" /> {creatingRole ? "Adding..." : "Add Role"}
             </button>
           </div>
         </div>
@@ -232,12 +276,7 @@ export function SecurityWorkspace({
                   </button>
                   <button
                     type="button"
-                    onClick={async () => {
-                      await api.deleteRole(r.id);
-                      if (activeRoleId === r.id) onSelectPreviewRole(null);
-                      onSecurityChanged();
-                      onNotify("Deleted role");
-                    }}
+                    onClick={() => handleDeleteRole(r)}
                     className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -312,10 +351,11 @@ export function SecurityWorkspace({
             </select>
             <button
               type="button"
+              disabled={creatingEmbed}
               onClick={handleCreateEmbed}
-              className="inline-flex items-center gap-1 rounded-full bg-[#9FE870] px-4 py-1.5 font-bold text-[#122B05] hover:bg-[#8FDE5D]"
+              className="inline-flex items-center gap-1 rounded-full bg-[#9FE870] px-4 py-1.5 font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
             >
-              <Lock className="h-3.5 w-3.5" /> Create Embed
+              <Lock className="h-3.5 w-3.5" /> {creatingEmbed ? "Creating..." : "Create Embed"}
             </button>
           </div>
         </div>
@@ -349,11 +389,7 @@ export function SecurityWorkspace({
                     </div>
                     <button
                       type="button"
-                      onClick={async () => {
-                        await api.deleteEmbed(emb.id);
-                        await loadEmbeds();
-                        onNotify("Revoked embed link");
-                      }}
+                      onClick={() => handleDeleteEmbed(emb.id)}
                       className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
                     >
                       <Trash2 className="h-3.5 w-3.5" />

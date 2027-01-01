@@ -23,6 +23,7 @@ import type {
   TsQuery,
 } from "@shared/types";
 import { api } from "@web/lib/api";
+import { errorMessage } from "@web/lib/errors";
 import { SecurityWorkspace } from "./SecurityWorkspace";
 
 interface AutomationWorkspaceProps {
@@ -60,6 +61,8 @@ export function AutomationWorkspace({
   const [schedules, setSchedules] = useState<QuerySchedule[]>([]);
   const [alerts, setAlerts] = useState<DataAlert[]>([]);
   const [evaluating, setEvaluating] = useState(false);
+  const [creatingSchedule, setCreatingSchedule] = useState(false);
+  const [creatingAlert, setCreatingAlert] = useState(false);
 
   // Schedule form
   const [schQueryId, setSchQueryId] = useState("");
@@ -81,6 +84,10 @@ export function AutomationWorkspace({
     setAlerts(aRes.alerts);
   };
 
+  // After a successful mutation, a failed list refresh must not be reported as a
+  // failed mutation (that would invite retries and duplicate schedules/alerts).
+  const refreshAfterMutation = () => load().catch(() => {});
+
   useEffect(() => {
     load().catch(() => {});
   }, []);
@@ -90,46 +97,68 @@ export function AutomationWorkspace({
   }, [queries, schQueryId]);
 
   const handleAddSchedule = async () => {
-    if (!schQueryId) return;
+    if (creatingSchedule || !schQueryId) return;
+    setCreatingSchedule(true);
     const q = queries.find((item) => item.id === schQueryId);
-    await api.createSchedule({
-      queryId: schQueryId,
-      name: schName.trim() || `Refresh ${q?.name ?? schQueryId}`,
-      intervalMinutes: schInterval,
-      enabled: true,
-    });
-    setSchName("");
-    await load();
-    onNotify("Scheduled Bun TS query refresh created");
+    try {
+      await api.createSchedule({
+        queryId: schQueryId,
+        name: schName.trim() || `Refresh ${q?.name ?? schQueryId}`,
+        intervalMinutes: schInterval,
+        enabled: true,
+      });
+      setSchName("");
+      await refreshAfterMutation();
+      onNotify("Scheduled Bun TS query refresh created");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to create schedule"));
+    } finally {
+      setCreatingSchedule(false);
+    }
   };
 
   const handleToggleSchedule = async (sch: QuerySchedule) => {
-    await api.updateSchedule(sch.id, { enabled: !sch.enabled });
-    await load();
-    onNotify(sch.enabled ? "Paused schedule" : "Resumed schedule");
+    try {
+      await api.updateSchedule(sch.id, { enabled: !sch.enabled });
+      await refreshAfterMutation();
+      onNotify(sch.enabled ? "Paused schedule" : "Resumed schedule");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to update schedule"));
+    }
   };
 
   const handleDeleteSchedule = async (id: string) => {
-    await api.deleteSchedule(id);
-    await load();
-    onNotify("Removed schedule");
+    try {
+      await api.deleteSchedule(id);
+      await refreshAfterMutation();
+      onNotify("Removed schedule");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to delete schedule"));
+    }
   };
 
   const handleAddAlert = async () => {
-    if (!altName.trim() || !altTable || !altField) return;
-    await api.createAlert({
-      name: altName.trim(),
-      tableName: altTable,
-      field: altField,
-      agg: altAgg,
-      operator: altOp,
-      threshold: Number(altThreshold),
-      webhookUrl: altWebhook.trim(),
-    });
-    setAltName("");
-    setAltWebhook("");
-    await load();
-    onNotify("Threshold alert created and evaluated");
+    if (creatingAlert || !altName.trim() || !altTable || !altField) return;
+    setCreatingAlert(true);
+    try {
+      await api.createAlert({
+        name: altName.trim(),
+        tableName: altTable,
+        field: altField,
+        agg: altAgg,
+        operator: altOp,
+        threshold: Number(altThreshold),
+        webhookUrl: altWebhook.trim(),
+      });
+      setAltName("");
+      setAltWebhook("");
+      await refreshAfterMutation();
+      onNotify("Threshold alert created and evaluated");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to create alert"));
+    } finally {
+      setCreatingAlert(false);
+    }
   };
 
   const handleEvaluateAlerts = async () => {
@@ -139,8 +168,20 @@ export function AutomationWorkspace({
       setAlerts(res.alerts);
       const triggeredCount = res.alerts.filter((a) => a.lastStatus === "triggered").length;
       onNotify(`Evaluated ${res.alerts.length} alerts (${triggeredCount} triggered)`);
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to evaluate alerts"));
     } finally {
       setEvaluating(false);
+    }
+  };
+
+  const handleDeleteAlert = async (id: string) => {
+    try {
+      await api.deleteAlert(id);
+      await refreshAfterMutation();
+      onNotify("Removed alert");
+    } catch (err) {
+      onNotify(errorMessage(err, "Failed to delete alert"));
     }
   };
 
@@ -237,10 +278,11 @@ export function AutomationWorkspace({
               />
               <button
                 type="button"
+                disabled={creatingSchedule}
                 onClick={handleAddSchedule}
-                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-4 py-1.5 font-semibold text-white hover:bg-[#163300]"
+                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-4 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
               >
-                <Plus className="h-3.5 w-3.5" /> Add
+                <Plus className="h-3.5 w-3.5" /> {creatingSchedule ? "Adding..." : "Add"}
               </button>
             </div>
           </div>
@@ -395,10 +437,11 @@ export function AutomationWorkspace({
               />
               <button
                 type="button"
+                disabled={creatingAlert}
                 onClick={handleAddAlert}
-                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300]"
+                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
               >
-                <Plus className="h-3.5 w-3.5" /> Add
+                <Plus className="h-3.5 w-3.5" /> {creatingAlert ? "Adding..." : "Add"}
               </button>
             </div>
           </div>
@@ -435,11 +478,7 @@ export function AutomationWorkspace({
                 </div>
                 <button
                   type="button"
-                  onClick={async () => {
-                    await api.deleteAlert(a.id);
-                    await load();
-                    onNotify("Removed alert");
-                  }}
+                  onClick={() => handleDeleteAlert(a.id)}
                   className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
