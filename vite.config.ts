@@ -3,6 +3,12 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
 
+const FONT_ASSET_PATTERN = /\.(?:woff2?|ttf|otf|eot)$/i;
+
+export function shouldInlineAsset(filePath: string): boolean | undefined {
+  return FONT_ASSET_PATTERN.test(filePath) ? false : undefined;
+}
+
 export default defineConfig({
   root: path.resolve(__dirname, "src/web"),
   plugins: [react(), tailwindcss()],
@@ -25,6 +31,8 @@ export default defineConfig({
     outDir: path.resolve(__dirname, "dist/web"),
     emptyOutDir: true,
     sourcemap: false,
+    // Keep fonts as hashed files so the strict CSP `font-src 'self'` allows them.
+    assetsInlineLimit: shouldInlineAsset,
     rollupOptions: {
       output: {
         manualChunks: {
