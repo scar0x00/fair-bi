@@ -234,31 +234,45 @@ export function buildEChartsOption(
 
   // --- FUNNEL ---
   if (visual.type === "funnel") {
-    const data = rows.map((r) => ({
-      name: String(r.x ?? "Stage"),
-      value: Number(r.y_0 ?? 0),
-    }));
+    const data = rows.map((r) => {
+      const numeric = Number(r.y_0 ?? 0);
+      return {
+        name: String(r.x ?? "Stage"),
+        value: Number.isFinite(numeric) ? numeric : 0,
+      };
+    });
+    const funnelSort: "descending" | "ascending" | "none" =
+      visual.sortBy === "y_asc"
+        ? "ascending"
+        : visual.sortBy === "x_asc" || visual.sortBy === "x_desc"
+          ? "none"
+          : "descending";
+    const formatFunnelValue = (val: unknown): string => {
+      if (val === null || val === undefined || val === "") return "—";
+      if (typeof val === "number" && !Number.isFinite(val)) return "—";
+      return formatValue(val, fmt);
+    };
     return {
       color: colors,
       textStyle: { fontFamily: FONT },
       tooltip: {
         ...baseTooltip,
         formatter: (params: unknown) => {
-          const p = params as { name: string; value: number; marker: string };
-          return `<div style="font-weight:600">${escapeHtml(p.name)}</div><div>${escapeHtml(formatValue(p.value, fmt))}</div>`;
+          const p = (params ?? {}) as { name?: unknown; value?: unknown; marker?: string };
+          return `<div style="font-weight:600">${escapeHtml(p.name)}</div><div>${escapeHtml(formatFunnelValue(p.value))}</div>`;
         },
       },
       series: [
         {
           type: "funnel",
-          left: "6%",
+          left: "4%",
           top: 12,
           bottom: 12,
           width: "42%",
           minSize: "20%",
           maxSize: "100%",
           gap: 6,
-          sort: "descending",
+          sort: funnelSort,
           itemStyle: { borderColor: "#FFFFFF", borderWidth: 2, borderRadius: 6 },
           label: {
             show: true,
@@ -268,11 +282,13 @@ export function buildEChartsOption(
             fontSize: 11,
             fontWeight: 600,
             lineHeight: 15,
-            width: 134,
+            width: 128,
             overflow: "break",
             formatter: (params: unknown) => {
-              const p = params as { name: string; value: number };
-              return `${p.name}\n${formatValue(p.value, fmt)}`;
+              const p = (params ?? {}) as { name?: unknown; value?: unknown };
+              const name = p.name === null || p.name === undefined ? "" : String(p.name);
+              const formatted = formatFunnelValue(p.value);
+              return name ? `${name}\n${formatted}` : formatted;
             },
           },
           labelLine: {
