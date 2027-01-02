@@ -27,7 +27,8 @@ import type {
 } from "@shared/types";
 import { api } from "@web/lib/api";
 import { buildEChartsOption } from "@web/lib/echartsBuilder";
-import { downloadCsv, formatValue } from "@web/lib/format";
+import { downloadCsv } from "@web/lib/format";
+import { buildVisualTablePresentation } from "@web/lib/visualTable";
 import { AskDataBar } from "./AskDataBar";
 import { EChartCanvas } from "./EChartCanvas";
 import { VisualCard } from "./VisualCard";
@@ -352,6 +353,9 @@ export function ReportWorkspace({
   };
 
   const selectedVisual = activePage.visuals.find((v) => v.id === selectedVisualId) ?? null;
+  const focusPresentation = focusState
+    ? buildVisualTablePresentation(focusState.visual, focusState.data, measures)
+    : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -932,7 +936,7 @@ export function ReportWorkspace({
       )}
 
       {/* Focus Mode Overlay */}
-      {focusState && (
+      {focusState && focusPresentation && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 sm:p-6 backdrop-blur-[2px]"
           onClick={() => setFocusState(null)}
@@ -953,7 +957,7 @@ export function ReportWorkspace({
               <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => downloadCsv(focusState.visual.title, focusState.data.rows)}
+                  onClick={() => downloadCsv(focusState.visual.title, focusPresentation.csvRows)}
                   className="inline-flex items-center gap-1.5 rounded-full border border-[#E4E8E0] px-3 py-1.5 text-[12px] font-semibold text-[#111813] hover:bg-[#F1F3EE]"
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -979,19 +983,19 @@ export function ReportWorkspace({
               <table className="w-full border-collapse text-left text-[12px] tabular-nums">
                 <thead className="sticky top-0 bg-[#F6F7F5] text-[#515D54]">
                   <tr>
-                    {focusState.data.columns.map((c) => (
-                      <th key={c} className="whitespace-nowrap border-b border-[#E4E8E0] px-3 py-2 font-semibold">
-                        {c}
+                    {focusPresentation.columns.map((column) => (
+                      <th key={column.key} className="whitespace-nowrap border-b border-[#E4E8E0] px-3 py-2 font-semibold">
+                        {column.label}
                       </th>
                     ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F1F3EE]">
-                  {focusState.data.rows.slice(0, 100).map((row, idx) => (
+                  {focusPresentation.rows.slice(0, 100).map((row, idx) => (
                     <tr key={idx}>
-                      {focusState.data.columns.map((c) => (
-                        <td key={c} className="whitespace-nowrap px-3 py-1.5 text-[#111813]">
-                          {typeof row[c] === "number" ? formatValue(row[c], "number") : String(row[c] ?? "—")}
+                      {focusPresentation.columns.map((column) => (
+                        <td key={column.key} className="whitespace-nowrap px-3 py-1.5 text-[#111813]">
+                          {focusPresentation.formatCell(column, row[column.key])}
                         </td>
                       ))}
                     </tr>
