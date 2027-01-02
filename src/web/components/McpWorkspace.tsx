@@ -177,7 +177,7 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
         {/* Connection Card */}
         <div className="grid min-w-0 gap-4 lg:grid-cols-12">
           <div className="min-w-0 rounded-2xl border border-[#E4E8E0] bg-white p-4 sm:p-5 lg:col-span-7">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3 xl:flex-nowrap">
               <div className="flex min-w-0 items-center gap-2.5">
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
                   <Bot className="h-4.5 w-4.5" />
