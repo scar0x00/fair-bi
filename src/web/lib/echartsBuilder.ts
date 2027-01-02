@@ -4,12 +4,91 @@ import { escapeHtml, formatAxisNumber, formatValue } from "./format";
 
 export const PALETTES: Record<VisualPalette, string[]> = {
   forest: ["#163300", "#3B7A57", "#87DB48", "#2563EB", "#D97706", "#E11D48", "#64748B"],
-  pastel: ["#2A6F4E", "#4A90D9", "#D99B26", "#C85A8B", "#6D5BD0", "#388E8E", "#5C6B73"],
-  ocean: ["#0F3D5E", "#2563EB", "#0EA5E9", "#14B8A6", "#6366F1", "#64748B", "#0D9488"],
+  pastel: ["#2A6F4E", "#4A90D9", "#D99B26", "#B94A7C", "#6D5BD0", "#2C7A7B", "#5C6B73"],
+  ocean: ["#0F3D5E", "#2563EB", "#0EA5E9", "#14B8A6", "#4F46E5", "#64748B", "#0F766E"],
   warm: ["#163300", "#C2410C", "#D97706", "#65A30D", "#BE123C", "#7C2D12", "#57534E"],
 };
 
+export const HEATMAP_COLOR_STOPS = ["#F1F7EA", "#C9F84A", "#7BCB52", "#3B7A57", "#163300"] as const;
+
 const FONT = '"Plus Jakarta Sans Variable", "Plus Jakarta Sans", -apple-system, sans-serif';
+
+export interface BuildEChartsOptions {
+  reducedMotion?: boolean;
+}
+
+export function parseHexColor(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, "");
+  if (clean.length === 3) {
+    const r = Number.parseInt(clean[0] + clean[0], 16);
+    const g = Number.parseInt(clean[1] + clean[1], 16);
+    const b = Number.parseInt(clean[2] + clean[2], 16);
+    return Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b) ? null : [r, g, b];
+  }
+  if (clean.length === 6) {
+    const r = Number.parseInt(clean.slice(0, 2), 16);
+    const g = Number.parseInt(clean.slice(2, 4), 16);
+    const b = Number.parseInt(clean.slice(4, 6), 16);
+    return Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b) ? null : [r, g, b];
+  }
+  return null;
+}
+
+function srgbChannelToLinear(channel255: number): number {
+  const c = channel255 / 255;
+  return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+export function relativeLuminance(hex: string): number {
+  const rgb = parseHexColor(hex);
+  if (!rgb) return 0.5;
+  return (
+    0.2126 * srgbChannelToLinear(rgb[0]) +
+    0.7152 * srgbChannelToLinear(rgb[1]) +
+    0.0722 * srgbChannelToLinear(rgb[2])
+  );
+}
+
+export function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Picks a WCAG AA (>= 4.5:1) foreground for a given fill color, preferring Fair BI
+ * brand inks (#FFFFFF vs #122B05) and falling back to #000000 on mid-tone stops
+ * where neither brand ink meets 4.5:1 (e.g. interpolated heatmap cells).
+ */
+export function pickReadableLabelColor(bgHex: string): "#FFFFFF" | "#122B05" | "#000000" {
+  const whiteContrast = contrastRatio(bgHex, "#FFFFFF");
+  const forestContrast = contrastRatio(bgHex, "#122B05");
+  if (Math.max(whiteContrast, forestContrast) >= 4.5) {
+    return whiteContrast >= forestContrast ? "#FFFFFF" : "#122B05";
+  }
+  const blackContrast = contrastRatio(bgHex, "#000000");
+  return whiteContrast >= blackContrast ? "#FFFFFF" : "#000000";
+}
+
+/**
+ * Interpolates a hex color along an ordered list of hex color stops for normalized t in [0, 1].
+ */
+export function interpolateHexColor(stops: readonly string[], t: number): string {
+  if (stops.length === 0) return "#FFFFFF";
+  if (stops.length === 1) return stops[0];
+  const clamped = Number.isFinite(t) ? Math.min(1, Math.max(0, t)) : 0;
+  const scaled = clamped * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const localT = scaled - idx;
+  const c0 = parseHexColor(stops[idx]) ?? [255, 255, 255];
+  const c1 = parseHexColor(stops[idx + 1]) ?? [255, 255, 255];
+  const r = Math.round(c0[0] + (c1[0] - c0[0]) * localT);
+  const g = Math.round(c0[1] + (c1[1] - c0[1]) * localT);
+  const b = Math.round(c0[2] + (c1[2] - c0[2]) * localT);
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`.toUpperCase();
+}
 
 function seriesLabel(visual: VisualConfig, idx: number, measures: Measure[]): string {
   const yf = visual.yFields[idx];
@@ -26,16 +105,35 @@ export function buildEChartsOption(
   visual: VisualConfig,
   rows: Record<string, unknown>[],
   measures: Measure[],
-  activeValues?: Set<string>
+  activeValues?: Set<string>,
+  options?: BuildEChartsOptions
 ): EChartsOption {
   const colors = PALETTES[visual.palette ?? "forest"] ?? PALETTES.forest;
   const fmt = visual.numberFormat ?? visual.yFields[0]?.format ?? "number";
   const showGrid = visual.showGrid !== false;
+  const reducedMotion = Boolean(options?.reducedMotion);
+
+  const motionConfig: Pick<
+    EChartsOption,
+    "animation" | "animationDuration" | "animationDurationUpdate" | "animationEasing" | "animationEasingUpdate"
+  > = {
+    animation: !reducedMotion,
+    animationDuration: reducedMotion ? 0 : 320,
+    animationDurationUpdate: reducedMotion ? 0 : 200,
+    animationEasing: "cubicOut",
+    animationEasingUpdate: "cubicOut",
+  };
 
   const baseTooltip: EChartsOption["tooltip"] = {
-    trigger: visual.type === "pie" || visual.type === "donut" || visual.type === "treemap" || visual.type === "funnel" || visual.type === "scatter" || visual.type === "heatmap"
-      ? "item"
-      : "axis",
+    trigger:
+      visual.type === "pie" ||
+      visual.type === "donut" ||
+      visual.type === "treemap" ||
+      visual.type === "funnel" ||
+      visual.type === "scatter" ||
+      visual.type === "heatmap"
+        ? "item"
+        : "axis",
     backgroundColor: "#FFFFFF",
     borderColor: "#E4E8E0",
     borderWidth: 1,
@@ -53,6 +151,7 @@ export function buildEChartsOption(
     const val = Number(rows[0]?.y_0 ?? 0);
     const maxVal = visual.kpiTarget ?? 100;
     return {
+      ...motionConfig,
       color: colors,
       textStyle: { fontFamily: FONT },
       series: [
@@ -86,7 +185,7 @@ export function buildEChartsOption(
             fontWeight: 500,
           },
           detail: {
-            valueAnimation: true,
+            valueAnimation: !reducedMotion,
             offsetCenter: [0, "-4%"],
             fontSize: 28,
             fontWeight: 700,
@@ -114,6 +213,7 @@ export function buildEChartsOption(
     const total = data.reduce((acc, d) => acc + d.value, 0);
 
     return {
+      ...motionConfig,
       color: colors,
       textStyle: { fontFamily: FONT },
       tooltip: {
@@ -121,7 +221,7 @@ export function buildEChartsOption(
         formatter: (params: unknown) => {
           const p = params as { name: string; value: number; percent: number; marker: string };
           return `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(p.name)}</div>
-                  <div style="font-variant-numeric:tabular-nums">${escapeHtml(formatValue(p.value, fmt))} <span style="color:#69756C">(${escapeHtml(p.percent)}%)</span></div>`;
+                  <div style="font-variant-numeric:tabular-nums">${escapeHtml(formatValue(p.value, fmt))} <span style="color:#5E6961">(${escapeHtml(p.percent)}%)</span></div>`;
         },
       },
       legend: {
@@ -153,7 +253,7 @@ export function buildEChartsOption(
               top: "51%",
               style: {
                 text: "Total",
-                fill: "#69756C",
+                fill: "#5E6961",
                 fontSize: 11,
                 fontWeight: 500,
                 fontFamily: FONT,
@@ -175,7 +275,7 @@ export function buildEChartsOption(
           },
           label: { show: false },
           emphasis: {
-            scale: true,
+            scale: !reducedMotion,
             scaleSize: 5,
           },
           data,
@@ -186,17 +286,24 @@ export function buildEChartsOption(
 
   // --- TREEMAP ---
   if (visual.type === "treemap") {
-    const data = rows.map((r, idx) => ({
-      name: String(r.x ?? `Item ${idx + 1}`),
-      value: Math.max(0, Number(r.y_0 ?? 0)),
-      itemStyle: {
-        color: colors[idx % colors.length],
-        borderRadius: 8,
-        borderColor: "#FFFFFF",
-        borderWidth: 3,
-      },
-    }));
+    const data = rows.map((r, idx) => {
+      const tileColor = colors[idx % colors.length];
+      return {
+        name: String(r.x ?? `Item ${idx + 1}`),
+        value: Math.max(0, Number(r.y_0 ?? 0)),
+        itemStyle: {
+          color: tileColor,
+          borderRadius: 8,
+          borderColor: "#FFFFFF",
+          borderWidth: 3,
+        },
+        label: {
+          color: pickReadableLabelColor(tileColor),
+        },
+      };
+    });
     return {
+      ...motionConfig,
       textStyle: { fontFamily: FONT },
       tooltip: {
         ...baseTooltip,
@@ -253,6 +360,7 @@ export function buildEChartsOption(
       return formatValue(val, fmt);
     };
     return {
+      ...motionConfig,
       color: colors,
       textStyle: { fontFamily: FONT },
       tooltip: {
@@ -306,17 +414,33 @@ export function buildEChartsOption(
   if (visual.type === "heatmap") {
     const xCats = Array.from(new Set(rows.map((r) => String(r.x ?? ""))));
     const yCats = Array.from(new Set(rows.map((r) => String(r.series ?? "All"))));
-    const vals = rows.map((r) => Number(r.y_0 ?? 0));
+    const vals = rows.map((r) => {
+      const n = Number(r.y_0 ?? 0);
+      return Number.isFinite(n) ? n : 0;
+    });
     const minVal = vals.length ? Math.min(...vals) : 0;
     const maxVal = vals.length ? Math.max(...vals) : 100;
+    const effectiveMax = maxVal === minVal ? minVal + 1 : maxVal;
 
-    const matrix = rows.map((r) => [
-      xCats.indexOf(String(r.x ?? "")),
-      yCats.indexOf(String(r.series ?? "All")),
-      Math.round(Number(r.y_0 ?? 0)),
-    ]);
+    const matrix = rows.map((r) => {
+      const rawVal = Number(r.y_0 ?? 0);
+      const cellVal = Number.isFinite(rawVal) ? Math.round(rawVal) : 0;
+      const ratio = effectiveMax > minVal ? (cellVal - minVal) / (effectiveMax - minVal) : 0;
+      const fillHex = interpolateHexColor(HEATMAP_COLOR_STOPS, ratio);
+      return {
+        value: [xCats.indexOf(String(r.x ?? "")), yCats.indexOf(String(r.series ?? "All")), cellVal] as [
+          number,
+          number,
+          number,
+        ],
+        label: {
+          color: pickReadableLabelColor(fillHex),
+        },
+      };
+    });
 
     return {
+      ...motionConfig,
       textStyle: { fontFamily: FONT },
       tooltip: {
         ...baseTooltip,
@@ -344,9 +468,9 @@ export function buildEChartsOption(
       visualMap: {
         show: false,
         min: minVal,
-        max: maxVal || 1,
+        max: effectiveMax,
         inRange: {
-          color: ["#F1F7EA", "#C9F84A", "#7BCB52", "#3B7A57", "#163300"],
+          color: [...HEATMAP_COLOR_STOPS],
         },
       },
       series: [
@@ -363,7 +487,7 @@ export function buildEChartsOption(
             fontSize: 11,
             fontWeight: 600,
             fontFamily: FONT,
-            color: "#111813",
+            color: "#122B05",
             formatter: (params: unknown) => {
               const p = params as { value: [number, number, number] };
               return formatAxisNumber(p.value[2], fmt);
@@ -385,6 +509,7 @@ export function buildEChartsOption(
     }
 
     return {
+      ...motionConfig,
       color: colors,
       textStyle: { fontFamily: FONT },
       tooltip: {
@@ -395,17 +520,20 @@ export function buildEChartsOption(
                   <div>X: ${escapeHtml(formatValue(p.value[0], "number"))} · Y: ${escapeHtml(formatValue(p.value[1], fmt))}</div>`;
         },
       },
-      legend: groups.size > 1 ? { bottom: 0, icon: "circle", itemWidth: 8, textStyle: { color: "#515D54", fontSize: 11 } } : undefined,
+      legend:
+        groups.size > 1
+          ? { bottom: 0, icon: "circle", itemWidth: 8, textStyle: { color: "#515D54", fontSize: 11 } }
+          : undefined,
       grid: { top: 16, right: 20, bottom: groups.size > 1 ? 38 : 26, left: 54 },
       xAxis: {
         type: "value",
         splitLine: { show: showGrid, lineStyle: { color: "#ECEFE9" } },
-        axisLabel: { color: "#69756C", fontSize: 11 },
+        axisLabel: { color: "#5E6961", fontSize: 11 },
       },
       yAxis: {
         type: "value",
         splitLine: { show: showGrid, lineStyle: { color: "#ECEFE9" } },
-        axisLabel: { color: "#69756C", fontSize: 11, formatter: (v: number) => formatAxisNumber(v, fmt) },
+        axisLabel: { color: "#5E6961", fontSize: 11, formatter: (v: number) => formatAxisNumber(v, fmt) },
       },
       series: Array.from(groups.entries()).map(([name, pts]) => ({
         name,
@@ -542,7 +670,7 @@ export function buildEChartsOption(
       lineStyle: { color: "#ECEFE9", width: 1 },
     },
     axisLabel: {
-      color: "#69756C",
+      color: "#5E6961",
       fontSize: 11,
       fontFamily: FONT,
       formatter: (v: number) => formatAxisNumber(v, fmt),
@@ -550,6 +678,7 @@ export function buildEChartsOption(
   };
 
   return {
+    ...motionConfig,
     color: colors,
     textStyle: { fontFamily: FONT },
     tooltip: {
@@ -601,7 +730,7 @@ export function buildEChartsOption(
               type: "value",
               splitLine: { show: false },
               axisLabel: {
-                color: "#69756C",
+                color: "#5E6961",
                 fontSize: 11,
                 fontFamily: FONT,
                 formatter: (v: number) => formatAxisNumber(v, secondaryFmt),

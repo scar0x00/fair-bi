@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { createToast, getToastAppearance, inferToastTone } from "./toast";
+import {
+  createKeyedToast,
+  createToast,
+  getToastAppearance,
+  getToastDurationMs,
+  inferToastTone,
+} from "./toast";
 
 describe("toast tone & appearance helpers (issue #21)", () => {
   test("uses error icon, alert role, and destructive styling for error toasts", () => {
@@ -57,5 +63,23 @@ describe("toast tone & appearance helpers (issue #21)", () => {
     expect(inferToastTone('Persisted 4 rows to DuckDB table "summary" in 12 ms')).toBe("success");
     expect(inferToastTone("Copied to clipboard")).toBe("success");
     expect(inferToastTone("Deleted query")).toBe("success");
+  });
+
+  test("keys repeated identical messages uniquely and adjusts duration for error and undo actions (issue #2 F20)", () => {
+    const first = createKeyedToast(1, "Copied to clipboard", "success");
+    const second = createKeyedToast(2, "Copied to clipboard", "success");
+    expect(first.id).not.toBe(second.id);
+    expect(first.message).toBe(second.message);
+    expect(getToastDurationMs(first)).toBe(3600);
+
+    const errToast = createKeyedToast(3, "Failed to save", "error");
+    expect(getToastDurationMs(errToast)).toBe(5000);
+
+    const undoToast = createKeyedToast(4, 'Removed "Revenue"', "info", {
+      label: "Undo",
+      onAction: () => {},
+    });
+    expect(undoToast.action?.label).toBe("Undo");
+    expect(getToastDurationMs(undoToast)).toBe(6500);
   });
 });

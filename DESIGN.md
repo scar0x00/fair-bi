@@ -5,18 +5,18 @@ Daylight-first modern consumer-grade clarity applied to serious analytics (inspi
 
 ## Palette
 - **Ground:** `#F6F7F5` (soft daylight mist)
-- **Surface (cards & panels):** `#FFFFFF` with `1px solid #E5E8E2` (single elevation language: hairline border, never border + heavy shadow)
+- **Surface (cards & panels):** `#FFFFFF` with `1px solid #E4E8E0` (single elevation language: hairline border, never border + heavy shadow)
 - **Recessed surface (chart wells, inputs):** `#F1F3EE`
 - **Primary Ink:** `#111813` (deep forest-charcoal)
-- **Secondary Ink:** `#525E55` (WCAG AA ≥ 4.5:1 on white and mist)
-- **Muted Ink:** `#6F7B72` (labels, axis ticks)
+- **Secondary Ink:** `#515D54` (WCAG AA ≥ 4.5:1 on white and mist)
+- **Muted Ink:** `#5E6961` (labels, axis ticks — WCAG AA ≥ 4.5:1 on white, mist, and recessed wells)
 - **Primary Active Control:** `#111813` background with `#FFFFFF` text (pill chips, active nav)
 - **Signature Accent:** `#9FE870` (Wise lime) and `#C9F84A` (electric chartreuse) always paired with `#122B05` deep forest text (≥ 10:1 contrast)
 - **Pastel KPI Tints:**
   - Mint: `#E5F7D4` / `#163300`
-  - Butter: `#FEF3BA` / `#3B2F00`
-  - Sky: `#E0F0FF` / `#0C3359`
-  - Blush: `#FCE8F3` / `#4E1435`
+  - Butter: `#FEF3BA` / `#3C2F00`
+  - Sky: `#E0F0FF` / `#0B3359`
+  - Blush: `#FCE8F3` / `#4F1436`
 - **ECharts Data Series (Forest & Lime default):** `#163300`, `#3B7A57`, `#87DB48`, `#2563EB`, `#D97706`, `#E11D48`, `#64748B`
 
 ## Typography

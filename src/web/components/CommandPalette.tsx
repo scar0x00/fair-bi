@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Bookmark as BookmarkIcon, Bot, Clock, Code2, Database, GitBranch, RefreshCw, Search } from "lucide-react";
 import type { Bookmark, DatasetTable, Report, TsQuery } from "@shared/types";
 
@@ -38,11 +38,19 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (open) {
+      previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery("");
       setSelectedIdx(0);
+      inputRef.current?.focus();
+    } else if (previousFocusRef.current) {
+      previousFocusRef.current.focus();
+      previousFocusRef.current = null;
     }
   }, [open]);
 
@@ -127,7 +135,16 @@ export function CommandPalette({
     );
   }, [reports, bookmarks, queries, datasets, query, onSelectReport, onApplyBookmark, onNavigateTab, onRefreshAll]);
 
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[selectedIdx]?.scrollIntoView({ block: "nearest" });
+  }, [open, selectedIdx]);
+
+  // Instant open/close (intentional non-animation per emil-design-eng frequency gate)
   if (!open) return null;
+
+  const activeItem = actions[selectedIdx];
+  const activeOptionId = activeItem ? `cmd-option-${activeItem.id}` : undefined;
 
   return (
     <div
@@ -135,44 +152,62 @@ export function CommandPalette({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-xl overflow-hidden rounded-2xl border border-[#E4E8E0] bg-white"
       >
         <div className="flex items-center gap-2.5 border-b border-[#E4E8E0] px-4 py-3">
-          <Search className="h-4 w-4 text-[#69756C]" />
+          <Search className="h-4 w-4 text-[#5E6961]" aria-hidden="true" />
           <input
+            ref={inputRef}
             autoFocus
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="command-palette-listbox"
+            aria-activedescendant={activeOptionId}
+            aria-label="Search commands, reports, bookmarks, queries, and tables"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
               setSelectedIdx(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") onClose();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                onClose();
+              }
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setSelectedIdx((i) => Math.min(actions.length - 1, i + 1));
+                setSelectedIdx((i) => Math.min(Math.max(0, actions.length - 1), i + 1));
               }
               if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setSelectedIdx((i) => Math.max(0, i - 1));
               }
               if (e.key === "Enter" && actions[selectedIdx]) {
+                e.preventDefault();
                 actions[selectedIdx].run();
                 onClose();
               }
             }}
             placeholder="Jump to reports, bookmarks, DuckDB tables, TS queries, or MCP..."
-            className="flex-1 bg-transparent text-[14px] text-[#111813] placeholder:text-[#69756C] focus:outline-none"
+            className="flex-1 bg-transparent text-[14px] text-[#111813] placeholder:text-[#5E6961] focus:outline-none"
           />
           <kbd className="rounded-md border border-[#E4E8E0] bg-[#F6F7F5] px-1.5 py-0.5 font-mono-code text-[10px] text-[#515D54]">
             ESC
           </kbd>
         </div>
 
-        <div className="max-h-96 overflow-y-auto p-2">
+        <div
+          id="command-palette-listbox"
+          role="listbox"
+          aria-label="Command palette results"
+          className="max-h-96 overflow-y-auto p-2"
+        >
           {actions.length === 0 ? (
-            <div className="p-6 text-center text-[13px] text-[#69756C]">No matching items.</div>
+            <div className="p-6 text-center text-[13px] text-[#5E6961]">No matching items.</div>
           ) : (
             actions.map((item, idx) => {
               const Icon = item.icon;
@@ -180,22 +215,28 @@ export function CommandPalette({
               return (
                 <button
                   key={item.id}
+                  id={`cmd-option-${item.id}`}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
                   type="button"
+                  role="option"
+                  aria-selected={active}
                   onMouseEnter={() => setSelectedIdx(idx)}
                   onClick={() => {
                     item.run();
                     onClose();
                   }}
-                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors duration-100 ${
                     active ? "bg-[#111813] text-white" : "text-[#111813] hover:bg-[#F6F7F5]"
                   }`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <Icon className={`h-4 w-4 shrink-0 ${active ? "text-[#9FE870]" : "text-[#3B7A57]"}`} />
+                    <Icon className={`h-4 w-4 shrink-0 ${active ? "text-[#9FE870]" : "text-[#3B7A57]"}`} aria-hidden="true" />
                     <div className="min-w-0">
                       <div className="truncate text-[13px] font-semibold">{item.label}</div>
                       {item.subtitle && (
-                        <div className={`truncate text-[11px] ${active ? "text-white/70" : "text-[#69756C]"}`}>
+                        <div className={`truncate text-[11px] ${active ? "text-white/75" : "text-[#5E6961]"}`}>
                           {item.subtitle}
                         </div>
                       )}

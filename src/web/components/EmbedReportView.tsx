@@ -102,7 +102,7 @@ export function EmbedReportView({ token }: { token: string }) {
               key={p.id}
               type="button"
               onClick={() => { setActivePageId(p.id); setFilters([]); }}
-              className={`rounded-full px-3 py-1 text-[12px] font-semibold ${
+              className={`pressable tap-pill rounded-full px-3 py-1 text-[12px] font-semibold ${
                 p.id === activePage.id ? "bg-[#111813] text-white" : "bg-[#F1F3EE] text-[#515D54]"
               }`}
             >
@@ -127,7 +127,7 @@ export function EmbedReportView({ token }: { token: string }) {
                       key={String(v)}
                       type="button"
                       onClick={() => toggleFilter(s.tableName, s.column, v)}
-                      className={`shrink-0 rounded-full px-3 py-1 text-[12px] font-medium ${
+                      className={`pressable tap-pill shrink-0 rounded-full px-3 py-1 text-[12px] font-medium ${
                         active ? "bg-[#111813] text-white" : "border border-[#E4E8E0] bg-white text-[#515D54]"
                       }`}
                     >

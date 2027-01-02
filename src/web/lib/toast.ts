@@ -1,10 +1,20 @@
 export type ToastTone = "success" | "error" | "info";
 
-export type NotifyFn = (msg: string, tone?: ToastTone) => void;
+export interface ToastAction {
+  label: string;
+  onAction: () => void;
+}
+
+export type NotifyFn = (msg: string, tone?: ToastTone, action?: ToastAction) => void;
 
 export interface ToastMessage {
   message: string;
   tone: ToastTone;
+}
+
+export interface KeyedToastMessage extends ToastMessage {
+  id: number;
+  action?: ToastAction;
 }
 
 export interface ToastAppearance {
@@ -26,6 +36,21 @@ export function createToast(message: string, tone?: ToastTone): ToastMessage {
     message,
     tone: tone ?? inferToastTone(message),
   };
+}
+
+export function createKeyedToast(
+  id: number,
+  message: string,
+  tone?: ToastTone,
+  action?: ToastAction
+): KeyedToastMessage {
+  const base = createToast(message, tone);
+  return action ? { id, ...base, action } : { id, ...base };
+}
+
+export function getToastDurationMs(toast: Pick<KeyedToastMessage, "tone" | "action">): number {
+  if (toast.action) return 6500;
+  return toast.tone === "error" ? 5000 : 3600;
 }
 
 export function getToastAppearance(tone: ToastTone): ToastAppearance {

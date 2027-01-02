@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import * as echarts from "echarts";
 import type { VisualConfig } from "@shared/types";
-import { buildEChartsOption } from "./echartsBuilder";
+import {
+  buildEChartsOption,
+  contrastRatio,
+  HEATMAP_COLOR_STOPS,
+  interpolateHexColor,
+  PALETTES,
+  pickReadableLabelColor,
+} from "./echartsBuilder";
 
 function makeFunnelVisual(overrides: Partial<VisualConfig> = {}): VisualConfig {
   return {
@@ -323,5 +330,133 @@ describe("buildEChartsOption funnel (issue #22)", () => {
         chart.dispose();
       }
     }
+  });
+});
+
+describe("buildEChartsOption dynamic label contrast & motion (issue #2 F1/F6/F9)", () => {
+  test("pickReadableLabelColor guarantees WCAG AA contrast (>= 4.5:1) across all palette tiles and heatmap stops", () => {
+    for (const colors of Object.values(PALETTES)) {
+      for (const hex of colors) {
+        const fg = pickReadableLabelColor(hex);
+        expect(contrastRatio(hex, fg)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+    for (const stop of HEATMAP_COLOR_STOPS) {
+      const fg = pickReadableLabelColor(stop);
+      expect(contrastRatio(stop, fg)).toBeGreaterThanOrEqual(4.5);
+    }
+    // Every interpolated stop along the heatmap gradient must remain WCAG AA >= 4.5:1
+    for (let i = 0; i <= 100; i++) {
+      const bg = interpolateHexColor(HEATMAP_COLOR_STOPS, i / 100);
+      const fg = pickReadableLabelColor(bg);
+      expect(contrastRatio(bg, fg)).toBeGreaterThanOrEqual(4.5);
+    }
+    // Mid-tone dead zone where neither #FFFFFF nor #122B05 hits 4.5:1 falls back to #000000
+    expect(pickReadableLabelColor("#4C8F56")).toBe("#000000");
+    expect(contrastRatio("#4C8F56", "#000000")).toBeGreaterThanOrEqual(4.5);
+    // Specifically verify the two previously failing F1 cases:
+    expect(pickReadableLabelColor("#163300")).toBe("#FFFFFF");
+    expect(pickReadableLabelColor("#3B7A57")).toBe("#FFFFFF");
+    expect(pickReadableLabelColor("#87DB48")).toBe("#122B05");
+    expect(pickReadableLabelColor("#D97706")).toBe("#122B05");
+    expect(pickReadableLabelColor("#F1F7EA")).toBe("#122B05");
+  });
+
+  test("interpolateHexColor maps normalized ratios cleanly across heatmap stops", () => {
+    expect(interpolateHexColor(HEATMAP_COLOR_STOPS, 0)).toBe("#F1F7EA");
+    expect(interpolateHexColor(HEATMAP_COLOR_STOPS, 0.5)).toBe("#7BCB52");
+    expect(interpolateHexColor(HEATMAP_COLOR_STOPS, 1)).toBe("#163300");
+    expect(interpolateHexColor(HEATMAP_COLOR_STOPS, -0.5)).toBe("#F1F7EA");
+    expect(interpolateHexColor(HEATMAP_COLOR_STOPS, 2)).toBe("#163300");
+  });
+
+  test("applies per-tile readable label colors on Treemap visuals", () => {
+    const treemapVisual: VisualConfig = {
+      id: "vis_tm",
+      pageId: "pg_1",
+      title: "Revenue by Category",
+      type: "treemap",
+      tableName: "sales",
+      x: 0,
+      y: 0,
+      w: 6,
+      h: 4,
+      xField: "category",
+      yFields: [{ field: "revenue", agg: "sum", format: "currency" }],
+      palette: "forest",
+      numberFormat: "currency",
+    };
+    const rows = [
+      { x: "Forest Dark", y_0: 500 },
+      { x: "Forest Mid", y_0: 400 },
+      { x: "Bright Lime", y_0: 300 },
+      { x: "Cobalt Blue", y_0: 250 },
+      { x: "Amber Gold", y_0: 200 },
+    ];
+    const option = buildEChartsOption(treemapVisual, rows, []);
+    const series = (option.series as Array<{ data: Array<{ itemStyle: { color: string }; label: { color: string } }> }>)[0];
+    expect(series.data[0].label.color).toBe("#FFFFFF");
+    expect(series.data[2].label.color).toBe("#122B05");
+    expect(series.data[4].label.color).toBe("#122B05");
+    for (const item of series.data) {
+      expect(contrastRatio(item.itemStyle.color, item.label.color)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  test("applies per-cell readable label colors on Heatmap visuals", () => {
+    const heatmapVisual: VisualConfig = {
+      id: "vis_hm",
+      pageId: "pg_1",
+      title: "Support Heatmap",
+      type: "heatmap",
+      tableName: "tickets",
+      x: 0,
+      y: 0,
+      w: 6,
+      h: 4,
+      xField: "priority",
+      legendField: "queue",
+      yFields: [{ field: "tickets", agg: "count", format: "integer" }],
+      palette: "forest",
+      numberFormat: "integer",
+    };
+    const rows = [
+      { x: "Low", series: "Billing", y_0: 5 },
+      { x: "Med", series: "Billing", y_0: 50 },
+      { x: "High", series: "Billing", y_0: 100 },
+    ];
+    const option = buildEChartsOption(heatmapVisual, rows, []);
+    const series = (option.series as Array<{ data: Array<{ value: [number, number, number]; label: { color: string } }> }>)[0];
+    expect(series.data[0].label.color).toBe("#122B05");
+    expect(series.data[1].label.color).toBe("#122B05");
+    expect(series.data[2].label.color).toBe("#FFFFFF");
+  });
+
+  test("sets tuned cubicOut durations and honors reducedMotion flag", () => {
+    const colVisual: VisualConfig = {
+      id: "vis_col",
+      pageId: "pg_1",
+      title: "Sales",
+      type: "column",
+      tableName: "sales",
+      x: 0,
+      y: 0,
+      w: 6,
+      h: 4,
+      xField: "region",
+      yFields: [{ field: "revenue", agg: "sum", format: "currency" }],
+      palette: "forest",
+      numberFormat: "currency",
+    };
+    const normal = buildEChartsOption(colVisual, [{ x: "EU", y_0: 100 }], []);
+    expect(normal.animation).toBe(true);
+    expect(normal.animationDuration).toBe(320);
+    expect(normal.animationDurationUpdate).toBe(200);
+    expect(normal.animationEasing).toBe("cubicOut");
+
+    const reduced = buildEChartsOption(colVisual, [{ x: "EU", y_0: 100 }], [], undefined, { reducedMotion: true });
+    expect(reduced.animation).toBe(false);
+    expect(reduced.animationDuration).toBe(0);
+    expect(reduced.animationDurationUpdate).toBe(0);
   });
 });
