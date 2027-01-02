@@ -175,36 +175,36 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
       {/* Main Connection + Live Playground + Audit Log */}
       <div className="flex min-w-0 flex-1 flex-col overflow-y-auto p-4 pb-24 space-y-5 sm:p-5 md:pb-6">
         {/* Connection Card */}
-        <div className="grid gap-4 lg:grid-cols-12">
-          <div className="rounded-2xl border border-[#E4E8E0] bg-white p-5 lg:col-span-7">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
+        <div className="grid min-w-0 gap-4 lg:grid-cols-12">
+          <div className="min-w-0 rounded-2xl border border-[#E4E8E0] bg-white p-4 sm:p-5 lg:col-span-7">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
                   <Bot className="h-4.5 w-4.5" />
                 </span>
-                <div>
+                <div className="min-w-0">
                   <h1 className="text-[16px] font-bold text-[#111813]">Model Context Protocol Server</h1>
                   <p className="text-[12px] text-[#515D54]">
                     Connect Claude, Cursor, Codex, T3 Code, or custom agents directly to DuckDB, Bun TS queries, and reports.
                   </p>
                 </div>
               </div>
-              <span className="inline-flex items-center gap-1 rounded-full bg-[#E5F7D4] px-2.5 py-1 text-[11px] font-semibold text-[#163300]">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#E5F7D4] px-2.5 py-1 text-[11px] font-semibold text-[#163300]">
                 <Shield className="h-3 w-3" />
                 {info?.authRequired ? "Bearer Protected" : "Open Local Mode"}
               </span>
             </div>
 
             {/* Live Endpoint Pill */}
-            <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-[#E4E8E0] bg-[#F6F7F5] px-3.5 py-2.5">
-              <div className="min-w-0">
+            <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-[#E4E8E0] bg-[#F6F7F5] px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 flex-1">
                 <div className="text-[11px] font-semibold text-[#515D54]">Streamable HTTP Endpoint</div>
-                <div className="truncate font-mono-code text-[13px] font-semibold text-[#111813]">{endpoint}</div>
+                <div className="break-all font-mono-code text-[13px] font-semibold text-[#111813]">{endpoint}</div>
               </div>
               <button
                 type="button"
                 onClick={() => handleCopy("endpoint", endpoint)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#111813] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#163300]"
+                className="inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 self-start rounded-full bg-[#111813] px-3.5 py-2 text-[11px] font-semibold text-white hover:bg-[#163300] sm:self-auto sm:py-1.5"
               >
                 {copiedKey === "endpoint" ? <Check className="h-3.5 w-3.5 text-[#9FE870]" /> : <Copy className="h-3.5 w-3.5" />}
                 {copiedKey === "endpoint" ? "Copied" : "Copy URL"}
@@ -212,10 +212,10 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
             </div>
 
             {/* Resources & Prompts Summary */}
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              <div className="rounded-xl bg-[#FAFBF9] p-3 border border-[#ECEFE9]">
+            <div className="mt-4 grid min-w-0 gap-3 sm:grid-cols-2">
+              <div className="min-w-0 rounded-xl bg-[#FAFBF9] p-3 border border-[#ECEFE9]">
                 <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[#111813]">
-                  <BookOpen className="h-3.5 w-3.5 text-[#3B7A57]" /> Resources ({info?.resources.length ?? 0})
+                  <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#3B7A57]" /> Resources ({info?.resources.length ?? 0})
                 </div>
                 <div className="space-y-1 font-mono-code text-[11px] text-[#515D54]">
                   {(info?.resources ?? []).map((r) => (
@@ -225,9 +225,9 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
                   ))}
                 </div>
               </div>
-              <div className="rounded-xl bg-[#FAFBF9] p-3 border border-[#ECEFE9]">
+              <div className="min-w-0 rounded-xl bg-[#FAFBF9] p-3 border border-[#ECEFE9]">
                 <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[#111813]">
-                  <Terminal className="h-3.5 w-3.5 text-[#3B7A57]" /> Prompts ({info?.prompts.length ?? 0})
+                  <Terminal className="h-3.5 w-3.5 shrink-0 text-[#3B7A57]" /> Prompts ({info?.prompts.length ?? 0})
                 </div>
                 <div className="space-y-1 font-mono-code text-[11px] text-[#515D54]">
                   {(info?.prompts ?? []).map((p) => (
@@ -241,13 +241,13 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
           </div>
 
           {/* Client Setup Config Card */}
-          <div className="flex flex-col rounded-2xl border border-[#E4E8E0] bg-white p-5 lg:col-span-5">
-            <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-1 rounded-full bg-[#F1F3EE] p-1">
+          <div className="flex min-w-0 flex-col rounded-2xl border border-[#E4E8E0] bg-white p-4 sm:p-5 lg:col-span-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex max-w-full min-w-0 items-center gap-1 rounded-full bg-[#F1F3EE] p-1">
                 <button
                   type="button"
                   onClick={() => setSnippetTab("http")}
-                  className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
+                  className={`whitespace-nowrap rounded-full px-3 py-1.5 text-[11px] font-semibold sm:py-1 ${
                     snippetTab === "http" ? "bg-[#111813] text-white" : "text-[#515D54]"
                   }`}
                 >
@@ -256,7 +256,7 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
                 <button
                   type="button"
                   onClick={() => setSnippetTab("stdio")}
-                  className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
+                  className={`whitespace-nowrap rounded-full px-3 py-1.5 text-[11px] font-semibold sm:py-1 ${
                     snippetTab === "stdio" ? "bg-[#111813] text-white" : "text-[#515D54]"
                   }`}
                 >
@@ -266,16 +266,16 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
               <button
                 type="button"
                 onClick={() => handleCopy("snippet", snippetTab === "http" ? httpConfigSnippet : stdioConfigSnippet)}
-                className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2.5 py-1 text-[11px] font-semibold text-[#111813] hover:bg-[#F1F3EE]"
+                className="inline-flex min-h-9 shrink-0 items-center justify-center gap-1 rounded-full border border-[#E4E8E0] px-3 py-2 text-[11px] font-semibold text-[#111813] hover:bg-[#F1F3EE] sm:min-h-0 sm:px-2.5 sm:py-1"
               >
                 {copiedKey === "snippet" ? <Check className="h-3 w-3 text-[#3B7A57]" /> : <Copy className="h-3 w-3" />}
                 Copy JSON
               </button>
             </div>
-            <pre className="flex-1 overflow-auto rounded-xl bg-[#F6F7F5] p-3.5 font-mono-code text-[11px] leading-relaxed text-[#111813]">
+            <pre className="min-w-0 max-w-full flex-1 overflow-x-auto rounded-xl bg-[#F6F7F5] p-3.5 font-mono-code text-[11px] leading-relaxed text-[#111813]">
               {snippetTab === "http" ? httpConfigSnippet : stdioConfigSnippet}
             </pre>
-            <p className="mt-2.5 text-[11px] text-[#69756C]">
+            <p className="mt-2.5 break-words text-[11px] text-[#69756C]">
               {info?.authRequired
                 ? <>Replace <code className="font-mono-code text-[#111813]">{"<FAIR_BI_MCP_TOKEN>"}</code> with your MCP token.</>
                 : <>Set <code className="font-mono-code text-[#111813]">FAIR_BI_MCP_TOKEN</code> in Docker to require Bearer auth.</>}
@@ -284,13 +284,13 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
         </div>
 
         {/* Interactive MCP Playground */}
-        <div className="rounded-2xl border border-[#E4E8E0] bg-white p-5">
+        <div className="min-w-0 rounded-2xl border border-[#E4E8E0] bg-white p-4 sm:p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-[14px] font-bold text-[#111813]">
+            <div className="min-w-0">
+              <h2 className="break-words text-[14px] font-bold text-[#111813]">
                 Interactive Tool Playground · <span className="font-mono-code text-[#163300]">{selectedTool}</span>
               </h2>
-              <p className="text-[12px] text-[#515D54]">
+              <p className="break-words text-[12px] text-[#515D54]">
                 {info?.tools.find((t) => t.name === selectedTool)?.description}
               </p>
             </div>
@@ -298,26 +298,26 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
               type="button"
               disabled={testing}
               onClick={handleTestTool}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[#9FE870] px-4 py-1.5 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
+              className="inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#9FE870] px-4 py-2 text-[12px] font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60 sm:py-1.5"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
               {testing ? "Calling /mcp..." : "Invoke via /mcp"}
             </button>
           </div>
 
-          <div className="grid gap-3 lg:grid-cols-2">
-            <div>
+          <div className="grid min-w-0 gap-3 lg:grid-cols-2">
+            <div className="min-w-0">
               <label className="mb-1 block text-[11px] font-semibold text-[#515D54]">JSON Arguments</label>
               <textarea
                 value={argsDraft}
                 onChange={(e) => setArgsDraft(e.target.value)}
                 rows={7}
-                className="w-full rounded-xl border border-[#E4E8E0] bg-[#FAFBF9] p-3 font-mono-code text-[12px] text-[#111813] focus:border-[#163300] focus:bg-white focus:outline-none"
+                className="w-full max-w-full min-w-0 rounded-xl border border-[#E4E8E0] bg-[#FAFBF9] p-3 font-mono-code text-[12px] text-[#111813] focus:border-[#163300] focus:bg-white focus:outline-none"
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <label className="mb-1 block text-[11px] font-semibold text-[#515D54]">JSON-RPC Response</label>
-              <pre className="h-[178px] overflow-auto rounded-xl border border-[#E4E8E0] bg-[#F6F7F5] p-3 font-mono-code text-[11px] text-[#111813]">
+              <pre className="h-[178px] max-w-full min-w-0 overflow-auto rounded-xl border border-[#E4E8E0] bg-[#F6F7F5] p-3 font-mono-code text-[11px] text-[#111813]">
                 {testOutput || "Click 'Invoke via /mcp' to send a real MCP tools/call request."}
               </pre>
             </div>
@@ -325,10 +325,10 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
         </div>
 
         {/* Live MCP Audit Log */}
-        <div className="rounded-2xl border border-[#E4E8E0] bg-white p-5">
-          <div className="mb-3 flex items-center justify-between">
+        <div className="min-w-0 rounded-2xl border border-[#E4E8E0] bg-white p-4 sm:p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Clock className="h-4 w-4 text-[#163300]" />
+              <Clock className="h-4 w-4 shrink-0 text-[#163300]" />
               <h2 className="text-[14px] font-bold text-[#111813]">Recent Agent Activity</h2>
             </div>
             <span className="text-[11px] text-[#69756C] tabular-nums">{info?.logs.length ?? 0} logged calls</span>
@@ -342,16 +342,16 @@ export function McpWorkspace({ onDataChanged, onNotify }: McpWorkspaceProps) {
             <div className="divide-y divide-[#F1F3EE] overflow-hidden rounded-xl border border-[#ECEFE9]">
               {info!.logs.slice(0, 12).map((log) => (
                 <div key={log.id} className="flex flex-wrap items-center justify-between gap-2 bg-white px-3.5 py-2.5 text-[12px]">
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex min-w-0 items-center gap-2.5">
                     {log.status === "success" ? (
                       <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#3B7A57]" />
                     ) : (
                       <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#B42318]" />
                     )}
-                    <span className="font-mono-code font-semibold text-[#111813]">{log.toolName}</span>
-                    <span className="truncate text-[#515D54]">{log.summary}</span>
+                    <span className="shrink-0 font-mono-code font-semibold text-[#111813]">{log.toolName}</span>
+                    <span className="min-w-0 truncate text-[#515D54]">{log.summary}</span>
                   </div>
-                  <div className="flex items-center gap-3 text-[11px] text-[#69756C] tabular-nums">
+                  <div className="flex shrink-0 items-center gap-3 text-[11px] text-[#69756C] tabular-nums">
                     <span>{log.durationMs} ms</span>
                     <span>{new Date(log.executedAt).toLocaleTimeString()}</span>
                   </div>
