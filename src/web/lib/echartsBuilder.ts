@@ -251,24 +251,34 @@ export function buildEChartsOption(
       series: [
         {
           type: "funnel",
-          left: "10%",
+          left: "6%",
           top: 12,
           bottom: 12,
-          width: "80%",
+          width: "42%",
+          minSize: "20%",
+          maxSize: "100%",
           gap: 6,
           sort: "descending",
           itemStyle: { borderColor: "#FFFFFF", borderWidth: 2, borderRadius: 6 },
           label: {
             show: true,
-            position: "inside",
-            color: "#FFFFFF",
+            position: "right",
+            color: "#111813",
             fontFamily: FONT,
-            fontSize: 12,
+            fontSize: 11,
             fontWeight: 600,
+            lineHeight: 15,
+            width: 134,
+            overflow: "break",
             formatter: (params: unknown) => {
               const p = params as { name: string; value: number };
-              return `${p.name} · ${formatAxisNumber(p.value, fmt)}`;
+              return `${p.name}\n${formatValue(p.value, fmt)}`;
             },
+          },
+          labelLine: {
+            show: true,
+            length: 10,
+            lineStyle: { color: "#B5BDB6", width: 1 },
           },
           data,
         },
