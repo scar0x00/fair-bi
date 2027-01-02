@@ -288,7 +288,7 @@ test("uses bounded measures and escapes CSV and tooltip text", () => {
 
   const funnel = buildEChartsOption({ ...visual, id: "funnel", type: "funnel" }, [{ x: "R&D <1>", y_0: 1 }], []);
   const funnelSeries = (funnel.series as { label: { formatter: (input: unknown) => string } }[])[0];
-  expect(funnelSeries.label.formatter({ name: "R&D <1>", value: 1 })).toBe("R&D <1> · 1");
+  expect(funnelSeries.label.formatter({ name: "R&D <1>", value: 1 })).toBe("R&D <1>\n1");
   expect((funnel.tooltip as { formatter: (input: unknown) => string }).formatter({ name: "R&D <1>", value: 1 })).toContain("R&amp;D &lt;1&gt;");
 });
 
