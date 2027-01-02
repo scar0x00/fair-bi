@@ -12,7 +12,7 @@
 
   --ink-primary: #111813;
   --ink-secondary: #515d54;
-  --ink-muted: #69756c;
+  --ink-muted: #5e6961;
 
   --accent-lime: #9fe870;
   --accent-lime-bright: #c9f84a;
@@ -34,6 +34,15 @@
   --tint-blush-bg: #fce8f3;
   --tint-blush-ink: #4f1436;
   --tint-blush-sub: #7a2d5a;
+
+  /* Motion tokens (emil-design-eng) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-press: 140ms;
+  --dur-fast: 180ms;
+  --dur-panel: 240ms;
+  --dur-drawer: 320ms;
 
   --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
@@ -60,6 +69,13 @@
 
   p {
     text-wrap: pretty;
+  }
+
+  button,
+  a[role="button"],
+  [role="button"] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
   }
 
   ::selection {
@@ -93,6 +109,191 @@
 }
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Press feedback & compositor-only motion utilities */
+.pressable {
+  transition:
+    transform var(--dur-press) var(--ease-out),
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.pressable:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Coarse pointer tap-target expansion (>= 40px) */
+@media (pointer: coarse) {
+  .tap-target {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .tap-pill {
+    min-height: 40px;
+    padding-top: 0.45rem;
+    padding-bottom: 0.45rem;
+  }
+}
+
+/* Gate non-essential hover shifts behind hover-capable fine pointers */
+@media (hover: hover) and (pointer: fine) {
+  .fair-card-hover {
+    transition: border-color var(--dur-fast) ease;
+  }
+  .fair-card-hover:hover {
+    border-color: var(--border-strong);
+  }
+  .fair-hover-bg {
+    transition:
+      background-color var(--dur-fast) ease,
+      color var(--dur-fast) ease;
+  }
+  .fair-hover-bg:hover {
+    background-color: var(--bg-well);
+    color: var(--ink-primary);
+  }
+}
+
+/* Trigger-anchored popover entrance */
+.fair-popover {
+  transform-origin: var(--popover-origin, top left);
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+@starting-style {
+  .fair-popover {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+}
+
+/* Subtle inline disclosure panel */
+.fair-disclosure {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
+}
+
+@starting-style {
+  .fair-disclosure {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+/* Toast slide + fade (CSS transition, never keyframes) */
+.fair-toast {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 220ms ease,
+    transform 220ms ease;
+}
+
+@starting-style {
+  .fair-toast {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+
+/* Focus Mode modal (240ms enter / 180ms exit) */
+.fair-modal-backdrop {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity var(--dur-panel) var(--ease-out),
+    visibility var(--dur-panel) var(--ease-out);
+}
+
+.fair-modal-backdrop[data-state="closing"] {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    visibility var(--dur-fast) var(--ease-out);
+}
+
+.fair-modal-panel {
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--dur-panel) var(--ease-out),
+    transform var(--dur-panel) var(--ease-out);
+}
+
+.fair-modal-panel[data-state="closing"] {
+  opacity: 0;
+  transform: scale(0.96);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+@starting-style {
+  .fair-modal-backdrop {
+    opacity: 0;
+  }
+  .fair-modal-panel {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+/* Mobile Visual Inspector drawer (320ms enter / 220ms exit) */
+.fair-drawer-backdrop {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity var(--dur-drawer) var(--ease-drawer),
+    visibility var(--dur-drawer) var(--ease-drawer);
+}
+
+.fair-drawer-backdrop[data-state="closing"] {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 220ms var(--ease-drawer),
+    visibility 220ms var(--ease-drawer);
+}
+
+.fair-drawer-panel {
+  transform: translateX(0);
+  transition: transform var(--dur-drawer) var(--ease-drawer);
+}
+
+.fair-drawer-panel[data-state="closing"] {
+  transform: translateX(100%);
+  transition: transform 220ms var(--ease-drawer);
+}
+
+@starting-style {
+  .fair-drawer-backdrop {
+    opacity: 0;
+  }
+  .fair-drawer-panel {
+    transform: translateX(100%);
+  }
+}
+
+/* Skeleton-to-chart 180ms opacity handoff */
+.fair-chart-reveal {
+  opacity: 1;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+@starting-style {
+  .fair-chart-reveal {
+    opacity: 0;
+  }
 }
 
 /* Mobile-first Power BI Responsive Report Grid */
@@ -161,7 +362,7 @@
 .cm-gutters {
   background-color: #f8f9f7 !important;
   border-right: 1px solid #e4e8e0 !important;
-  color: #7c877f !important;
+  color: #626d65 !important;
 }
 
 .cm-activeLine {
@@ -186,6 +387,44 @@
 
 .skeleton-pulse {
   animation: fair-pulse 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* Reduced motion: keep gentle opacity/color confirmation, drop spatial movement */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-pulse {
+    animation: none;
+    opacity: 0.65;
+  }
+  .pressable:active:not(:disabled) {
+    transform: none;
+  }
+  .animate-spin {
+    animation-duration: 3s;
+  }
+  .fair-popover,
+  .fair-disclosure,
+  .fair-toast,
+  .fair-modal-panel,
+  .fair-drawer-panel {
+    transform: none;
+    transition: opacity var(--dur-fast) ease;
+  }
+  .fair-modal-panel[data-state="closing"],
+  .fair-drawer-panel[data-state="closing"] {
+    transform: none;
+    opacity: 0;
+    transition: opacity var(--dur-fast) ease;
+  }
+  @starting-style {
+    .fair-popover,
+    .fair-disclosure,
+    .fair-toast,
+    .fair-modal-panel,
+    .fair-drawer-panel {
+      transform: none;
+      opacity: 0;
+    }
+  }
 }
 
 @media print {

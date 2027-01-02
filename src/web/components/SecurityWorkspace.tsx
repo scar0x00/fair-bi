@@ -4,6 +4,7 @@ import type { CreatedEmbedLink, DatasetTable, EmbedLink, Report, RlsRole } from 
 import { api } from "@web/lib/api";
 import { errorMessage } from "@web/lib/errors";
 import type { NotifyFn } from "@web/lib/toast";
+import { ConfirmButton } from "./ConfirmButton";
 import {
   MAX_ROLE_RULES,
   ROLE_OPERATORS,
@@ -40,6 +41,7 @@ export function SecurityWorkspace({
   onNotify,
 }: SecurityWorkspaceProps) {
   const [embeds, setEmbeds] = useState<EmbedLink[]>([]);
+  const [embedsError, setEmbedsError] = useState<string | null>(null);
   const [createdEmbed, setCreatedEmbed] = useState<CreatedEmbedLink | null>(null);
   const [savingRole, setSavingRole] = useState(false);
   const [roleForm, setRoleForm] = useState<RoleFormState>(() => emptyRoleForm(datasets));
@@ -66,6 +68,7 @@ export function SecurityWorkspace({
     const res = await api.listEmbeds();
     if (requestId === embedRequestId.current) {
       setEmbeds(res.embeds);
+      setEmbedsError(null);
       setCreatedEmbed((current) =>
         current && res.embeds.some((embed) => embed.id === current.id) ? current : null
       );
@@ -73,15 +76,17 @@ export function SecurityWorkspace({
   };
 
   useEffect(() => {
-    setCreatedEmbed((current) => current && reports.some((report) => report.id === current.reportId) ? current : null);
-    loadEmbeds().catch(() => {});
+    setCreatedEmbed((current) => (current && reports.some((report) => report.id === current.reportId) ? current : null));
+    loadEmbeds().catch((err) => {
+      setEmbedsError(errorMessage(err, "Failed to load signed embed links."));
+    });
   }, [reports]);
 
   useEffect(() => {
     setCreatedEmbed((current) =>
       current && (!current.roleId || roles.some((role) => role.id === current.roleId)) ? current : null
     );
-    setEmbRoleId((current) => current && roles.some((role) => role.id === current) ? current : "");
+    setEmbRoleId((current) => (current && roles.some((role) => role.id === current) ? current : ""));
     if (roleForm.editingRoleId && !roles.some((role) => role.id === roleForm.editingRoleId)) {
       setRoleForm(cancelRoleEdit(datasets));
       setRoleFormError(null);
@@ -112,10 +117,10 @@ export function SecurityWorkspace({
     try {
       if (roleForm.editingRoleId) {
         const { role } = await api.updateRole(roleForm.editingRoleId, payload);
-        onNotify(`Updated role "${role.name}"`);
+        onNotify(`Updated role "${role.name}"`, "success");
       } else {
         const { role } = await api.createRole(payload);
-        onNotify(`Created RLS role "${role.name}"`);
+        onNotify(`Created RLS role "${role.name}"`, "success");
       }
       setRoleForm(emptyRoleForm(datasets));
       onSecurityChanged();
@@ -129,7 +134,7 @@ export function SecurityWorkspace({
   const handleEditRole = (role: RlsRole) => {
     setRoleForm(roleFormForEdit(role));
     setRoleFormError(null);
-    onNotify(`Editing role "${role.name}"`);
+    onNotify(`Editing role "${role.name}"`, "info");
   };
 
   const handleCancelEdit = () => {
@@ -155,7 +160,7 @@ export function SecurityWorkspace({
       } catch {
         // The embed was created; a list refresh failure should not imply creation failed.
       }
-      onNotify(embAllowFilters ? "Created signed embed link" : "Created locked embed link");
+      onNotify(embAllowFilters ? "Created signed embed link" : "Created locked embed link", "success");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to create embed link"), "error");
     } finally {
@@ -171,10 +176,10 @@ export function SecurityWorkspace({
         setRoleForm(emptyRoleForm(datasets));
         setRoleFormError(null);
       }
-      setCreatedEmbed((current) => current?.roleId === role.id ? null : current);
-      setEmbRoleId((current) => current === role.id ? "" : current);
+      setCreatedEmbed((current) => (current?.roleId === role.id ? null : current));
+      setEmbRoleId((current) => (current === role.id ? "" : current));
       onSecurityChanged();
-      onNotify("Deleted role");
+      onNotify("Deleted role", "success");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to delete role"), "error");
     }
@@ -183,11 +188,11 @@ export function SecurityWorkspace({
   const handleDeleteEmbed = async (id: string) => {
     try {
       await api.deleteEmbed(id);
-      setCreatedEmbed((current) => current?.id === id ? null : current);
+      setCreatedEmbed((current) => (current?.id === id ? null : current));
       setEmbeds((current) => current.filter((embed) => embed.id !== id));
       // The embed was revoked; a list refresh failure should not imply revocation failed.
       await loadEmbeds().catch(() => {});
-      onNotify("Revoked embed link");
+      onNotify("Revoked embed link", "success");
     } catch (err) {
       onNotify(errorMessage(err, "Failed to revoke embed link"), "error");
     }
@@ -196,7 +201,7 @@ export function SecurityWorkspace({
   const copyText = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      onNotify("Copied to clipboard");
+      onNotify("Copied to clipboard", "success");
     } catch {
       onNotify("Could not copy to clipboard", "error");
     }
@@ -209,18 +214,18 @@ export function SecurityWorkspace({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E8E0] px-5 py-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#E0F0FF] text-[#0B3359]">
-              <Shield className="h-4 w-4" />
+              <Shield className="h-4 w-4" aria-hidden="true" />
             </span>
             <div className="min-w-0">
-              <h2 className="text-[15px] font-bold text-[#111813]">RBAC & Row-Level Security</h2>
-              <p className="text-[12px] text-[#69756C]">Server-enforced DuckDB row filters per role</p>
+              <h2 className="text-[15px] font-bold text-[#111813]">RBAC &amp; Row-Level Security</h2>
+              <p className="text-[12px] text-[#5E6961]">Server-enforced DuckDB row filters per role</p>
             </div>
           </div>
           {activeRoleId && (
             <button
               type="button"
               onClick={() => onSelectPreviewRole(null)}
-              className="rounded-full bg-[#FEF3BA] px-3 py-1 text-[11px] font-bold text-[#3C2F00]"
+              className="pressable rounded-full bg-[#FEF3BA] px-3 py-1 text-[11px] font-bold text-[#3C2F00]"
             >
               Reset View-As
             </button>
@@ -279,7 +284,7 @@ export function SecurityWorkspace({
 
           <div className="space-y-2">
             {roleForm.rules.length === 0 && (
-              <p className="rounded-lg border border-dashed border-[#E4E8E0] bg-white px-3 py-2 text-[11px] text-[#69756C]">
+              <p className="rounded-lg border border-dashed border-[#E4E8E0] bg-white px-3 py-2 text-[11px] text-[#5E6961]">
                 No rules yet. A role without rules fails closed and blocks every table until a rule is added.
               </p>
             )}
@@ -291,7 +296,7 @@ export function SecurityWorkspace({
               return (
                 <div key={index} className="rounded-xl border border-[#E4E8E0] bg-white p-2.5">
                   <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-bold uppercase tracking-wide text-[#69756C]">
+                    <span className="text-[10px] font-bold uppercase tracking-wide text-[#5E6961]">
                       Rule {index + 1}
                     </span>
                     <button
@@ -301,9 +306,9 @@ export function SecurityWorkspace({
                         setRoleFormError(null);
                       }}
                       aria-label={`Remove rule ${index + 1}`}
-                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2 py-0.5 text-[10px] font-semibold text-[#69756C] hover:text-[#B42318]"
+                      className="pressable inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2 py-0.5 text-[10px] font-semibold text-[#5E6961] hover:text-[#B42318]"
                     >
-                      <X className="h-3 w-3" /> Remove
+                      <X className="h-3 w-3" aria-hidden="true" /> Remove
                     </button>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -351,7 +356,9 @@ export function SecurityWorkspace({
                       value={rule.operator}
                       onChange={(event) => {
                         setRoleForm((current) =>
-                          updateRuleDraft(current, index, { operator: event.target.value as RoleFormState["rules"][number]["operator"] })
+                          updateRuleDraft(current, index, {
+                            operator: event.target.value as RoleFormState["rules"][number]["operator"],
+                          })
                         );
                         setRoleFormError(null);
                       }}
@@ -393,11 +400,11 @@ export function SecurityWorkspace({
                 setRoleForm((current) => addRuleDraft(current, datasets));
                 setRoleFormError(null);
               }}
-              className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE] disabled:opacity-60"
+              className="pressable inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE] disabled:opacity-60"
             >
-              <Plus className="h-3.5 w-3.5" /> Add Rule
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add Rule
             </button>
-            <span className="text-[10px] text-[#69756C]">
+            <span className="text-[10px] text-[#5E6961]">
               Rules are conjunctive within each connected table group. Unruled tables require an active relationship to a ruled table.
             </span>
           </div>
@@ -413,12 +420,12 @@ export function SecurityWorkspace({
               type="button"
               disabled={savingRole}
               onClick={handleSaveRole}
-              className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
+              className="pressable inline-flex items-center gap-1 rounded-full bg-[#111813] px-3.5 py-1.5 font-semibold text-white hover:bg-[#163300] disabled:opacity-60"
             >
               {roleForm.editingRoleId ? (
-                <Pencil className="h-3.5 w-3.5" />
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               {savingRole ? "Saving..." : roleForm.editingRoleId ? "Save Role" : "Add Role"}
             </button>
@@ -427,7 +434,7 @@ export function SecurityWorkspace({
                 type="button"
                 disabled={savingRole}
                 onClick={handleCancelEdit}
-                className="rounded-full border border-[#E4E8E0] bg-white px-3 py-1.5 font-semibold text-[#111813] hover:bg-[#F1F3EE] disabled:opacity-60"
+                className="pressable rounded-full border border-[#E4E8E0] bg-white px-3 py-1.5 font-semibold text-[#111813] hover:bg-[#F1F3EE] disabled:opacity-60"
               >
                 Cancel
               </button>
@@ -449,9 +456,7 @@ export function SecurityWorkspace({
                       {r.permission}
                     </span>
                   </div>
-                  {r.description && (
-                    <p className="mt-0.5 truncate text-[11px] text-[#69756C]">{r.description}</p>
-                  )}
+                  {r.description && <p className="mt-0.5 truncate text-[11px] text-[#5E6961]">{r.description}</p>}
                   <div className="mt-1 flex flex-wrap gap-1">
                     {r.rules.length === 0 ? (
                       <span className="rounded-md bg-[#FEF3BA] px-2 py-0.5 font-mono-code text-[10px] text-[#3C2F00]">
@@ -475,36 +480,38 @@ export function SecurityWorkspace({
                     type="button"
                     onClick={() => handleEditRole(r)}
                     aria-label={`Edit role ${r.name}`}
-                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
+                    className={`pressable inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
                       isEditing
                         ? "border border-[#163300] bg-[#E5F7D4] text-[#163300]"
                         : "border border-[#E4E8E0] bg-white text-[#111813] hover:bg-[#F1F3EE]"
                     }`}
                   >
-                    <Pencil className="h-3 w-3" /> {isEditing ? "Editing" : "Edit"}
+                    <Pencil className="h-3 w-3" aria-hidden="true" /> {isEditing ? "Editing" : "Edit"}
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       onSelectPreviewRole(isPreviewing ? null : r.id);
-                      onNotify(isPreviewing ? "Exited View-As role" : `Viewing reports as "${r.name}"`);
+                      onNotify(isPreviewing ? "Exited View-As role" : `Viewing reports as "${r.name}"`, "info");
                     }}
-                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
+                    className={`pressable inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
                       isPreviewing
                         ? "bg-[#9FE870] text-[#122B05]"
                         : "border border-[#E4E8E0] bg-white text-[#111813] hover:bg-[#F1F3EE]"
                     }`}
                   >
-                    <Eye className="h-3 w-3" /> {isPreviewing ? "Active" : "View As"}
+                    <Eye className="h-3 w-3" aria-hidden="true" /> {isPreviewing ? "Active" : "View As"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteRole(r)}
-                    aria-label={`Delete role ${r.name}`}
-                    className="flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#69756C] hover:text-[#B42318]"
+                  <ConfirmButton
+                    ariaLabel={`Delete role ${r.name}`}
+                    confirmTitle={`Delete role "${r.name}"?`}
+                    confirmDescription="Embed links locked to this role will be invalidated."
+                    confirmLabel="Delete"
+                    onConfirm={() => handleDeleteRole(r)}
+                    className="tap-target flex h-7 w-7 items-center justify-center rounded-full border border-[#E4E8E0] text-[#5E6961] hover:text-[#B42318]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  </ConfirmButton>
                 </div>
               </div>
             );
@@ -517,11 +524,11 @@ export function SecurityWorkspace({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E8E0] px-5 py-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#E5F7D4] text-[#163300]">
-              <Share2 className="h-4 w-4" />
+              <Share2 className="h-4 w-4" aria-hidden="true" />
             </span>
             <div className="min-w-0">
               <h2 className="text-[15px] font-bold text-[#111813]">Signed Embed Sharing</h2>
-              <p className="text-[12px] text-[#69756C]">HMAC-signed read-only links locked to an RLS role</p>
+              <p className="text-[12px] text-[#5E6961]">HMAC-signed read-only links locked to an RLS role</p>
             </div>
           </div>
           <span className="rounded-full bg-[#F1F3EE] px-2.5 py-1 text-[11px] font-semibold text-[#515D54] tabular-nums">
@@ -532,6 +539,7 @@ export function SecurityWorkspace({
         {/* Add Embed Form */}
         <div className="space-y-2 border-b border-[#E4E8E0] bg-[#FAFBF9] p-4 text-[12px]">
           <input
+            aria-label="Embed share label"
             value={embName}
             onChange={(e) => setEmbName(e.target.value)}
             placeholder="Share label (e.g. Board Deck Embed - Europe)"
@@ -539,6 +547,7 @@ export function SecurityWorkspace({
           />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <select
+              aria-label="Report to embed"
               value={embedReport?.id ?? ""}
               disabled={!embedReport}
               onChange={(e) => setSelectedReportId(e.target.value)}
@@ -552,6 +561,7 @@ export function SecurityWorkspace({
               ))}
             </select>
             <select
+              aria-label="Lock embed to RLS role"
               value={embRoleId}
               onChange={(e) => setEmbRoleId(e.target.value)}
               className="min-w-0 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
@@ -566,6 +576,7 @@ export function SecurityWorkspace({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <select
+              aria-label="Embed link expiration"
               value={embDays}
               onChange={(e) => setEmbDays(e.target.value)}
               className="min-w-0 flex-1 rounded-lg border border-[#E4E8E0] bg-white px-2.5 py-1.5"
@@ -579,9 +590,9 @@ export function SecurityWorkspace({
               type="button"
               disabled={creatingEmbed || !embedReport}
               onClick={handleCreateEmbed}
-              className="inline-flex items-center gap-1 rounded-full bg-[#9FE870] px-4 py-1.5 font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
+              className="pressable inline-flex items-center gap-1 rounded-full bg-[#9FE870] px-4 py-1.5 font-bold text-[#122B05] hover:bg-[#8FDE5D] disabled:opacity-60"
             >
-              <Lock className="h-3.5 w-3.5" /> {creatingEmbed ? "Creating..." : "Create Embed"}
+              <Lock className="h-3.5 w-3.5" aria-hidden="true" /> {creatingEmbed ? "Creating..." : "Create Embed"}
             </button>
           </div>
           <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#E4E8E0] bg-white px-3 py-2 text-[11px] text-[#515D54]">
@@ -597,11 +608,11 @@ export function SecurityWorkspace({
               <span>When off, the embed is a locked view: viewer filters and slicers are rejected.</span>
             </span>
           </label>
-          <p className="text-[#69756C]">Each link is shown only when you create it. Copy it before closing the panel.</p>
+          <p className="text-[#5E6961]">Each link is shown only when you create it. Copy it before closing the panel.</p>
         </div>
 
         {createdEmbed && (
-          <div className="space-y-2 border-b border-[#E4E8E0] bg-[#F1F8EA] p-4 text-[12px]">
+          <div className="fair-disclosure space-y-2 border-b border-[#E4E8E0] bg-[#F1F8EA] p-4 text-[12px]">
             <p role="status" className="font-semibold text-[#111813]">
               Embed link created for {createdEmbed.name} · filters {createdEmbed.allowFilters ? "allowed" : "locked"}
             </p>
@@ -616,29 +627,33 @@ export function SecurityWorkspace({
               <button
                 type="button"
                 onClick={() => copyText(createdEmbedUrl)}
-                className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE]"
+                className="pressable inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE]"
               >
-                <Copy className="h-3 w-3" /> Copy URL
+                <Copy className="h-3 w-3" aria-hidden="true" /> Copy URL
               </button>
               <button
                 type="button"
-                onClick={() => copyText(`<iframe src="${createdEmbedUrl}" width="100%" height="760" frameborder="0" style="border-radius:16px"></iframe>`)}
-                className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE]"
+                onClick={() =>
+                  copyText(
+                    `<iframe src="${createdEmbedUrl}" width="100%" height="760" frameborder="0" style="border-radius:16px"></iframe>`
+                  )
+                }
+                className="pressable inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] bg-white px-3 py-1 font-semibold text-[#111813] hover:bg-[#F1F3EE]"
               >
-                <Code className="h-3 w-3" /> Copy &lt;iframe&gt;
+                <Code className="h-3 w-3" aria-hidden="true" /> Copy &lt;iframe&gt;
               </button>
               <a
                 href={createdEmbedUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 rounded-full bg-[#111813] px-3 py-1 font-semibold text-white hover:bg-[#163300]"
+                className="pressable inline-flex items-center gap-1 rounded-full bg-[#111813] px-3 py-1 font-semibold text-white hover:bg-[#163300]"
               >
-                <ExternalLink className="h-3 w-3" /> Preview
+                <ExternalLink className="h-3 w-3" aria-hidden="true" /> Preview
               </a>
               <button
                 type="button"
                 onClick={() => setCreatedEmbed(null)}
-                className="ml-auto rounded-full px-3 py-1 font-semibold text-[#163300] hover:bg-[#E5F7D4]"
+                className="pressable ml-auto rounded-full px-3 py-1 font-semibold text-[#163300] hover:bg-[#E5F7D4]"
               >
                 Done
               </button>
@@ -647,9 +662,16 @@ export function SecurityWorkspace({
         )}
 
         <div className="divide-y divide-[#F1F3EE] p-4">
+          {embedsError && (
+            <p role="alert" className="mb-3 rounded-xl border border-[#F5C2C0] bg-[#FFF5F5] px-3 py-2 text-[12px] text-[#B42318]">
+              {embedsError}
+            </p>
+          )}
           {visibleEmbeds.length === 0 ? (
-            <div className="rounded-xl bg-[#F6F7F5] p-5 text-center text-[12px] text-[#69756C]">
-              {embedReport ? "Create a signed embed link to share a report via URL or iframe." : "Create a report to enable signed sharing."}
+            <div className="rounded-xl bg-[#F6F7F5] p-5 text-center text-[12px] text-[#5E6961]">
+              {embedReport
+                ? "Create a signed embed link to share a report via URL or iframe."
+                : "Create a report to enable signed sharing."}
             </div>
           ) : (
             visibleEmbeds.map((emb) => {
@@ -661,7 +683,7 @@ export function SecurityWorkspace({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="text-[13px] font-semibold text-[#111813]">{emb.name}</div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#69756C]">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#5E6961]">
                         <span>{rptName}</span>
                         <span className="rounded-full bg-[#E0F0FF] px-2 py-0.5 font-semibold text-[#0B3359]">
                           {roleNameLabel}
@@ -676,22 +698,30 @@ export function SecurityWorkspace({
                           Filters: {emb.allowFilters ? "Allowed" : "Locked"}
                         </span>
                       </div>
-                      <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-[#69756C]">
-                        <span>Created <time dateTime={emb.createdAt}>{new Date(emb.createdAt).toLocaleDateString()}</time></span>
-                        {emb.expiresAt
-                          ? <span>Expires <time dateTime={emb.expiresAt}>{new Date(emb.expiresAt).toLocaleDateString()}</time></span>
-                          : <span>Never expires</span>}
+                      <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-[#5E6961]">
+                        <span>
+                          Created <time dateTime={emb.createdAt}>{new Date(emb.createdAt).toLocaleDateString()}</time>
+                        </span>
+                        {emb.expiresAt ? (
+                          <span>
+                            Expires <time dateTime={emb.expiresAt}>{new Date(emb.expiresAt).toLocaleDateString()}</time>
+                          </span>
+                        ) : (
+                          <span>Never expires</span>
+                        )}
                       </div>
-                      <div className="mt-1 break-all font-mono-code text-[10px] text-[#69756C]">{emb.id}</div>
+                      <div className="mt-1 break-all font-mono-code text-[10px] text-[#5E6961]">{emb.id}</div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteEmbed(emb.id)}
-                      aria-label={`Revoke ${emb.name}`}
-                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2.5 py-1 text-[11px] font-semibold text-[#69756C] hover:text-[#B42318]"
+                    <ConfirmButton
+                      ariaLabel={`Revoke ${emb.name}`}
+                      confirmTitle={`Revoke "${emb.name}"?`}
+                      confirmDescription="Anyone using this embed URL will immediately lose access."
+                      confirmLabel="Revoke"
+                      onConfirm={() => handleDeleteEmbed(emb.id)}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#E4E8E0] px-2.5 py-1 text-[11px] font-semibold text-[#5E6961] hover:text-[#B42318]"
                     >
-                      <Trash2 className="h-3 w-3" /> Revoke
-                    </button>
+                      <Trash2 className="h-3 w-3" aria-hidden="true" /> Revoke
+                    </ConfirmButton>
                   </div>
                 </div>
               );

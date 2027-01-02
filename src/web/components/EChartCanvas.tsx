@@ -1,6 +1,8 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 import * as echarts from "echarts";
 import type { ECharts, EChartsOption } from "echarts";
+import { getEChartsStructureSignature, shouldUseNotMerge } from "@web/lib/uiHelpers";
+import { usePrefersReducedMotion } from "@web/lib/usePrefersReducedMotion";
 
 export interface EChartCanvasHandle {
   exportPng: (filename: string) => void;
@@ -18,8 +20,10 @@ export const EChartCanvas = forwardRef<EChartCanvasHandle, EChartCanvasProps>(fu
 ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<ECharts | null>(null);
+  const prevSigRef = useRef<string | null>(null);
   const clickHandlerRef = useRef(onItemClick);
   clickHandlerRef.current = onItemClick;
+  const reducedMotion = usePrefersReducedMotion();
 
   useImperativeHandle(ref, () => ({
     exportPng(filename: string) {
@@ -43,6 +47,7 @@ export const EChartCanvas = forwardRef<EChartCanvasHandle, EChartCanvasProps>(fu
 
     const instance = echarts.init(el, undefined, { renderer: "canvas" });
     chartRef.current = instance;
+    prevSigRef.current = null;
 
     instance.on("click", (params) => {
       const label = params.name;
@@ -51,22 +56,43 @@ export const EChartCanvas = forwardRef<EChartCanvasHandle, EChartCanvasProps>(fu
       }
     });
 
+    let resizeFrame = 0;
     const ro = new ResizeObserver(() => {
-      instance.resize();
+      if (resizeFrame) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        instance.resize();
+      });
     });
     ro.observe(el);
 
     return () => {
+      if (resizeFrame) cancelAnimationFrame(resizeFrame);
       ro.disconnect();
       instance.dispose();
       chartRef.current = null;
+      prevSigRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if (!chartRef.current) return;
-    chartRef.current.setOption(option, { notMerge: true, lazyUpdate: false });
-  }, [option]);
+    const chart = chartRef.current;
+    if (!chart) return;
+    const nextSig = getEChartsStructureSignature(option);
+    const notMerge = shouldUseNotMerge(prevSigRef.current, nextSig);
+    prevSigRef.current = nextSig;
+
+    const resolvedOption: EChartsOption = {
+      ...option,
+      animation: reducedMotion ? false : (option.animation ?? true),
+      animationDuration: reducedMotion ? 0 : (option.animationDuration ?? 320),
+      animationDurationUpdate: reducedMotion ? 0 : (option.animationDurationUpdate ?? 200),
+      animationEasing: option.animationEasing ?? "cubicOut",
+      animationEasingUpdate: option.animationEasingUpdate ?? "cubicOut",
+    };
+
+    chart.setOption(resolvedOption, { notMerge, lazyUpdate: false });
+  }, [option, reducedMotion]);
 
   return <div ref={containerRef} className={className ?? "h-full w-full"} />;
 });
