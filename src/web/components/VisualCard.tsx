@@ -208,36 +208,53 @@ export function VisualCard({
 
     return (
       <div
-        role={editMode ? "button" : undefined}
-        tabIndex={editMode ? 0 : undefined}
-        aria-label={editMode ? `Select KPI visual ${visual.title}` : undefined}
         onClick={() => editMode && onSelect()}
-        onKeyDown={(e) => {
-          if (editMode && (e.key === "Enter" || e.key === " ")) {
-            e.preventDefault();
-            onSelect();
-          }
-        }}
         className={`group relative flex h-full flex-col justify-between overflow-hidden rounded-2xl border p-3 sm:p-4 transition-colors duration-150 ${tint.card} ${
           editMode ? "cursor-pointer" : ""
         } ${selected && editMode ? "ring-2 ring-[#163300] ring-offset-2 ring-offset-[#F6F7F5]" : ""}`}
       >
         <div className="flex min-w-0 items-start justify-between gap-1.5 sm:gap-2">
-          <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
-            <span className={`flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full ${tint.iconBg}`}>
-              <KpiIcon className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.9} aria-hidden="true" />
-            </span>
-            <div className="min-w-0">
-              <h3 className={`truncate text-[12px] sm:text-[13px] font-semibold leading-tight ${tint.title}`}>
-                {visual.title}
-              </h3>
-              {visual.subtitle && (
-                <p className={`mt-0.5 hidden truncate text-[11px] leading-tight sm:block ${tint.sub}`}>
-                  {visual.subtitle}
-                </p>
-              )}
+          {editMode ? (
+            <button
+              type="button"
+              aria-label={`Select KPI visual ${visual.title}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelect();
+              }}
+              className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#163300] focus-visible:rounded-lg sm:gap-2.5"
+            >
+              <span className={`flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full ${tint.iconBg}`}>
+                <KpiIcon className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.9} aria-hidden="true" />
+              </span>
+              <span className="min-w-0">
+                <span className={`block truncate text-[12px] sm:text-[13px] font-semibold leading-tight ${tint.title}`}>
+                  {visual.title}
+                </span>
+                {visual.subtitle && (
+                  <span className={`mt-0.5 hidden truncate text-[11px] leading-tight sm:block ${tint.sub}`}>
+                    {visual.subtitle}
+                  </span>
+                )}
+              </span>
+            </button>
+          ) : (
+            <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+              <span className={`flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full ${tint.iconBg}`}>
+                <KpiIcon className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.9} aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <h3 className={`truncate text-[12px] sm:text-[13px] font-semibold leading-tight ${tint.title}`}>
+                  {visual.title}
+                </h3>
+                {visual.subtitle && (
+                  <p className={`mt-0.5 hidden truncate text-[11px] leading-tight sm:block ${tint.sub}`}>
+                    {visual.subtitle}
+                  </p>
+                )}
+              </div>
             </div>
-          </div>
+          )}
 
           {editMode && (
             <div className="touch-visible flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">

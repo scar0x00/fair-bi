@@ -33,6 +33,7 @@ import { buildEChartsOption } from "@web/lib/echartsBuilder";
 import { downloadCsv } from "@web/lib/format";
 import type { NotifyFn } from "@web/lib/toast";
 import { buildVisualTablePresentation } from "@web/lib/visualTable";
+import { restoreDeletedPage, restoreDeletedVisual } from "@web/lib/uiHelpers";
 import { AskDataBar } from "./AskDataBar";
 import { ConfirmButton } from "./ConfirmButton";
 import { EChartCanvas } from "./EChartCanvas";
@@ -111,6 +112,8 @@ export function ReportWorkspace({
   const focusPreviousElRef = useRef<HTMLElement | null>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inspectorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeReportRef = useRef<Report | null>(report);
+  activeReportRef.current = report;
 
   const closeFocusMode = useCallback(() => {
     if (!focusState || focusClosing) return;
@@ -456,7 +459,9 @@ export function ReportWorkspace({
   };
 
   const handleDeleteVisual = (vis: VisualConfig) => {
-    const snapshot = report;
+    const targetReportId = report.id;
+    const targetPageId = activePage.id;
+    const originalIndex = activePage.visuals.findIndex((item) => item.id === vis.id);
     updateActivePage((p) => ({
       ...p,
       visuals: p.visuals.filter((item) => item.id !== vis.id),
@@ -465,7 +470,18 @@ export function ReportWorkspace({
     onNotify(`Removed "${vis.title}"`, "info", {
       label: "Undo",
       onAction: () => {
-        onReportUpdated(snapshot);
+        const restored = restoreDeletedVisual(
+          activeReportRef.current,
+          targetReportId,
+          targetPageId,
+          vis,
+          originalIndex
+        );
+        if (!restored) {
+          onNotify("Undo unavailable after switching reports", "info");
+          return;
+        }
+        onReportUpdated(restored);
         setDirty(true);
       },
     });
@@ -501,18 +517,30 @@ export function ReportWorkspace({
 
   const handleDeletePage = (pageId: string) => {
     if (report.pages.length <= 1) return;
-    const snapshot = report;
-    const deletedPage = report.pages.find((p) => p.id === pageId);
+    const targetReportId = report.id;
+    const originalIndex = report.pages.findIndex((p) => p.id === pageId);
+    const deletedPage = originalIndex >= 0 ? report.pages[originalIndex] : undefined;
+    if (!deletedPage) return;
     const remaining = report.pages.filter((p) => p.id !== pageId);
     updateReportLocal({ ...report, pages: remaining });
     if (activePageId === pageId) {
       setActivePageId(remaining[0].id);
     }
-    onNotify(`Removed page "${deletedPage?.name ?? "Page"}"`, "info", {
+    onNotify(`Removed page "${deletedPage.name}"`, "info", {
       label: "Undo",
       onAction: () => {
-        onReportUpdated(snapshot);
-        setActivePageId(pageId);
+        const restored = restoreDeletedPage(
+          activeReportRef.current,
+          targetReportId,
+          deletedPage,
+          originalIndex
+        );
+        if (!restored) {
+          onNotify("Undo unavailable after switching reports", "info");
+          return;
+        }
+        onReportUpdated(restored);
+        setActivePageId(deletedPage.id);
         setDirty(true);
       },
     });

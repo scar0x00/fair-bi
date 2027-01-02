@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { VisualConfig } from "@shared/types";
+import type { Report, VisualConfig } from "@shared/types";
 import { buildEChartsOption } from "./echartsBuilder";
 import {
   getEChartsStructureSignature,
+  restoreDeletedPage,
+  restoreDeletedVisual,
   selectPrimaryDataBarColumn,
   shouldUseNotMerge,
   validateJsonObjectInput,
@@ -67,6 +69,104 @@ describe("ECharts structural merge decision (issue #2 F9)", () => {
     const colSig = getEChartsStructureSignature(colOpt);
     expect(shouldUseNotMerge(colSig, getEChartsStructureSignature(pieOpt))).toBe(true);
     expect(shouldUseNotMerge(colSig, getEChartsStructureSignature(comboOpt))).toBe(true);
+
+    // area <-> line shares series.type === "line", but areaStyle must force notMerge: true
+    const lineOpt = buildEChartsOption({ ...baseVisual, type: "line" }, [{ x: "NA", y_0: 100 }], []);
+    const areaOpt = buildEChartsOption({ ...baseVisual, type: "area" }, [{ x: "NA", y_0: 100 }], []);
+    expect(
+      shouldUseNotMerge(getEChartsStructureSignature(areaOpt), getEChartsStructureSignature(lineOpt))
+    ).toBe(true);
+
+    // heatmap <-> treemap and legend-split series count shrinkage (4 -> 2)
+    const heatOpt = buildEChartsOption(
+      { ...baseVisual, type: "heatmap", legendField: "seg" },
+      [{ x: "NA", series: "S1", y_0: 10 }],
+      []
+    );
+    const treeOpt = buildEChartsOption({ ...baseVisual, type: "treemap" }, [{ x: "NA", y_0: 10 }], []);
+    expect(
+      shouldUseNotMerge(getEChartsStructureSignature(heatOpt), getEChartsStructureSignature(treeOpt))
+    ).toBe(true);
+
+    const fourSeries = buildEChartsOption(
+      { ...baseVisual, type: "column", legendField: "seg" },
+      [
+        { x: "NA", series: "A", y_0: 1 },
+        { x: "NA", series: "B", y_0: 2 },
+        { x: "NA", series: "C", y_0: 3 },
+        { x: "NA", series: "D", y_0: 4 },
+      ],
+      []
+    );
+    const twoSeries = buildEChartsOption(
+      { ...baseVisual, type: "column", legendField: "seg" },
+      [
+        { x: "NA", series: "A", y_0: 1 },
+        { x: "NA", series: "B", y_0: 2 },
+      ],
+      []
+    );
+    expect(
+      shouldUseNotMerge(getEChartsStructureSignature(fourSeries), getEChartsStructureSignature(twoSeries))
+    ).toBe(true);
+  });
+});
+
+describe("restoreDeletedVisual & restoreDeletedPage (undo toast safety)", () => {
+  const vis1: VisualConfig = {
+    id: "v1",
+    pageId: "p1",
+    title: "Revenue",
+    type: "kpi",
+    tableName: "sales",
+    x: 0,
+    y: 0,
+    w: 3,
+    h: 2,
+    yFields: [{ field: "revenue", agg: "sum" }],
+  };
+  const vis2: VisualConfig = { ...vis1, id: "v2", title: "Margin" };
+  const makeReport = (id: string, pages: Report["pages"]): Report => ({
+    id,
+    name: `Report ${id}`,
+    description: "",
+    pages,
+    createdAt: "2027-01-01T00:00:00.000Z",
+    updatedAt: "2027-01-01T00:00:00.000Z",
+  });
+
+  test("refuses to restore when active report switched or is null", () => {
+    const reportB = makeReport("rpt_b", [{ id: "p1", reportId: "rpt_b", name: "B", orderIndex: 0, slicers: [], visuals: [] }]);
+    expect(restoreDeletedVisual(null, "rpt_a", "p1", vis1, 0)).toBeNull();
+    expect(restoreDeletedVisual(reportB, "rpt_a", "p1", vis1, 0)).toBeNull();
+    expect(restoreDeletedPage(null, "rpt_a", { id: "p2", reportId: "rpt_a", name: "P2", orderIndex: 1, slicers: [], visuals: [] }, 1)).toBeNull();
+    expect(restoreDeletedPage(reportB, "rpt_a", { id: "p2", reportId: "rpt_a", name: "P2", orderIndex: 1, slicers: [], visuals: [] }, 1)).toBeNull();
+  });
+
+  test("restores visual at original index without clobbering concurrent edits and is idempotent", () => {
+    const current = makeReport("rpt_a", [
+      { id: "p1", reportId: "rpt_a", name: "Main", orderIndex: 0, slicers: [], visuals: [{ ...vis2, title: "Margin (Renamed)" }] },
+    ]);
+    const restored = restoreDeletedVisual(current, "rpt_a", "p1", vis1, 0);
+    expect(restored?.pages[0].visuals.map((v) => v.id)).toEqual(["v1", "v2"]);
+    expect(restored?.pages[0].visuals[1].title).toBe("Margin (Renamed)");
+    // Calling undo again does not duplicate
+    expect(restoreDeletedVisual(restored, "rpt_a", "p1", vis1, 0)?.pages[0].visuals.map((v) => v.id)).toEqual([
+      "v1",
+      "v2",
+    ]);
+    // Missing page returns null
+    expect(restoreDeletedVisual(current, "rpt_a", "missing_page", vis1, 0)).toBeNull();
+  });
+
+  test("restores deleted page at original index and is idempotent", () => {
+    const p2 = { id: "p2", reportId: "rpt_a", name: "Detail", orderIndex: 1, slicers: [], visuals: [vis2] };
+    const current = makeReport("rpt_a", [
+      { id: "p1", reportId: "rpt_a", name: "Main", orderIndex: 0, slicers: [], visuals: [vis1] },
+    ]);
+    const restored = restoreDeletedPage(current, "rpt_a", p2, 1);
+    expect(restored?.pages.map((p) => p.id)).toEqual(["p1", "p2"]);
+    expect(restoreDeletedPage(restored, "rpt_a", p2, 1)?.pages.map((p) => p.id)).toEqual(["p1", "p2"]);
   });
 });
 

@@ -345,6 +345,15 @@ describe("buildEChartsOption dynamic label contrast & motion (issue #2 F1/F6/F9)
       const fg = pickReadableLabelColor(stop);
       expect(contrastRatio(stop, fg)).toBeGreaterThanOrEqual(4.5);
     }
+    // Every interpolated stop along the heatmap gradient must remain WCAG AA >= 4.5:1
+    for (let i = 0; i <= 100; i++) {
+      const bg = interpolateHexColor(HEATMAP_COLOR_STOPS, i / 100);
+      const fg = pickReadableLabelColor(bg);
+      expect(contrastRatio(bg, fg)).toBeGreaterThanOrEqual(4.5);
+    }
+    // Mid-tone dead zone where neither #FFFFFF nor #122B05 hits 4.5:1 falls back to #000000
+    expect(pickReadableLabelColor("#4C8F56")).toBe("#000000");
+    expect(contrastRatio("#4C8F56", "#000000")).toBeGreaterThanOrEqual(4.5);
     // Specifically verify the two previously failing F1 cases:
     expect(pickReadableLabelColor("#163300")).toBe("#FFFFFF");
     expect(pickReadableLabelColor("#3B7A57")).toBe("#FFFFFF");

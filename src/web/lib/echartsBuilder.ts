@@ -58,12 +58,18 @@ export function contrastRatio(hexA: string, hexB: string): number {
 }
 
 /**
- * Picks the higher-contrast Fair BI foreground (#FFFFFF vs #122B05) for a given fill color.
+ * Picks a WCAG AA (>= 4.5:1) foreground for a given fill color, preferring Fair BI
+ * brand inks (#FFFFFF vs #122B05) and falling back to #000000 on mid-tone stops
+ * where neither brand ink meets 4.5:1 (e.g. interpolated heatmap cells).
  */
-export function pickReadableLabelColor(bgHex: string): "#FFFFFF" | "#122B05" {
+export function pickReadableLabelColor(bgHex: string): "#FFFFFF" | "#122B05" | "#000000" {
   const whiteContrast = contrastRatio(bgHex, "#FFFFFF");
   const forestContrast = contrastRatio(bgHex, "#122B05");
-  return whiteContrast >= forestContrast ? "#FFFFFF" : "#122B05";
+  if (Math.max(whiteContrast, forestContrast) >= 4.5) {
+    return whiteContrast >= forestContrast ? "#FFFFFF" : "#122B05";
+  }
+  const blackContrast = contrastRatio(bgHex, "#000000");
+  return whiteContrast >= blackContrast ? "#FFFFFF" : "#000000";
 }
 
 /**

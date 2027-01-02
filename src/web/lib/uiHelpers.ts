@@ -1,4 +1,5 @@
 import type { EChartsOption } from "echarts";
+import type { Report, ReportPage, VisualConfig } from "@shared/types";
 
 export interface JsonObjectValidationSuccess {
   valid: true;
@@ -84,7 +85,8 @@ export function getEChartsStructureSignature(option: EChartsOption): string {
   const seriesSig = seriesList
     .map((s) => {
       const item = s as Record<string, unknown>;
-      return `${String(item.type ?? "")}:${String(item.yAxisIndex ?? 0)}:${String(item.stack ?? "")}:${String(item.name ?? "")}`;
+      const hasArea = item.areaStyle ? 1 : 0;
+      return `${String(item.type ?? "")}:${String(item.yAxisIndex ?? 0)}:${String(item.stack ?? "")}:${hasArea}:${String(item.name ?? "")}`;
     })
     .join("|");
 
@@ -109,4 +111,46 @@ export function getEChartsStructureSignature(option: EChartsOption): string {
 
 export function shouldUseNotMerge(prevSignature: string | null, nextSignature: string): boolean {
   return prevSignature === null || prevSignature !== nextSignature;
+}
+
+/**
+ * Safely re-inserts a deleted visual onto the active report only if it still matches
+ * the report (and page) from which the visual was removed. Idempotent if already present.
+ */
+export function restoreDeletedVisual(
+  currentReport: Report | null,
+  targetReportId: string,
+  targetPageId: string,
+  visual: VisualConfig,
+  originalIndex: number
+): Report | null {
+  if (!currentReport || currentReport.id !== targetReportId) return null;
+  const page = currentReport.pages.find((p) => p.id === targetPageId);
+  if (!page) return null;
+  if (page.visuals.some((v) => v.id === visual.id)) return currentReport;
+  const insertAt = Math.min(page.visuals.length, Math.max(0, originalIndex));
+  const nextVisuals = [...page.visuals];
+  nextVisuals.splice(insertAt, 0, visual);
+  return {
+    ...currentReport,
+    pages: currentReport.pages.map((p) => (p.id === targetPageId ? { ...p, visuals: nextVisuals } : p)),
+  };
+}
+
+/**
+ * Safely re-inserts a deleted page onto the active report only if it still matches
+ * the report from which the page was removed. Idempotent if already present.
+ */
+export function restoreDeletedPage(
+  currentReport: Report | null,
+  targetReportId: string,
+  page: ReportPage,
+  originalIndex: number
+): Report | null {
+  if (!currentReport || currentReport.id !== targetReportId) return null;
+  if (currentReport.pages.some((p) => p.id === page.id)) return currentReport;
+  const insertAt = Math.min(currentReport.pages.length, Math.max(0, originalIndex));
+  const nextPages = [...currentReport.pages];
+  nextPages.splice(insertAt, 0, page);
+  return { ...currentReport, pages: nextPages };
 }

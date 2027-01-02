@@ -604,21 +604,16 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                 return (
                   <div
                     key={ds.name}
-                    role="button"
-                    tabIndex={0}
-                    aria-current={active ? "true" : undefined}
-                    onClick={selectTable}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        selectTable();
-                      }
-                    }}
-                    className={`group flex cursor-pointer items-start justify-between gap-2 rounded-xl px-3 py-2.5 transition-colors ${
+                    className={`group flex items-start justify-between gap-2 rounded-xl px-3 py-2.5 transition-colors ${
                       active ? "bg-[#111813] text-white" : "text-[#111813] hover:bg-[#F1F3EE]"
                     }`}
                   >
-                    <div className="min-w-0">
+                    <button
+                      type="button"
+                      aria-current={active ? "true" : undefined}
+                      onClick={selectTable}
+                      className="min-w-0 flex-1 cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9FE870] focus-visible:rounded-lg"
+                    >
                       <div className="flex items-center gap-1.5">
                         <Database className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[#9FE870]" : "text-[#3B7A57]"}`} aria-hidden="true" />
                         <span className="truncate text-[13px] font-semibold">{ds.displayName}</span>
@@ -627,8 +622,8 @@ export function DataExplorer({ datasets, onDataChanged, onNotify }: DataExplorer
                         <span className="truncate font-mono-code">{ds.name}</span>
                         <span className="tabular-nums">· {ds.rowCount}</span>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-1">
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
                           active

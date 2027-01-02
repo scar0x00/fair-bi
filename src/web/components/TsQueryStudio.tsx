@@ -128,6 +128,7 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
   const editorQueryIdRef = useRef<string | null>(null);
   // F13: Cache EditorState per query id to preserve undo history & cursor across switches
   const editorStatesRef = useRef<Map<string, EditorState>>(new Map());
+  const deletedIdsRef = useRef<Set<string>>(new Set());
   const runningRef = useRef(false);
   const runSeqRef = useRef(0);
   const runRef = useRef<() => void>(() => {});
@@ -197,6 +198,7 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
     });
     setDeletedIds((prev) => {
       const next = pruneDeletedIds(prev, queries);
+      deletedIdsRef.current = new Set(next);
       return next.length === prev.length ? prev : next;
     });
     const current = activeQueryRef.current;
@@ -228,8 +230,9 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
     editorQueryIdRef.current = initialQuery.id;
 
     return () => {
-      if (editorQueryIdRef.current) {
-        editorStatesRef.current.set(editorQueryIdRef.current, view.state);
+      const prevId = editorQueryIdRef.current;
+      if (prevId && !deletedIdsRef.current.has(prevId)) {
+        editorStatesRef.current.set(prevId, view.state);
       }
       view.destroy();
       editorViewRef.current = null;
@@ -255,8 +258,9 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
 
     const view = editorViewRef.current;
     if (view && editorQueryIdRef.current !== activeQueryId) {
-      if (editorQueryIdRef.current) {
-        editorStatesRef.current.set(editorQueryIdRef.current, view.state);
+      const prevId = editorQueryIdRef.current;
+      if (prevId && !deletedIdsRef.current.has(prevId)) {
+        editorStatesRef.current.set(prevId, view.state);
       }
       const nextDoc =
         draftRef.current?.queryId === activeQueryId ? draftRef.current.code : currentQuery.code;
@@ -432,7 +436,11 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
   const handleDeleteQuery = async (id: string) => {
     try {
       await api.deleteQuery(id);
+      deletedIdsRef.current.add(id);
       editorStatesRef.current.delete(id);
+      if (editorQueryIdRef.current === id) {
+        editorQueryIdRef.current = null;
+      }
       setPendingQueries((prev) => prev.filter((q) => q.id !== id));
       setDeletedIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
       if (activeQueryRef.current?.id === id) {
@@ -500,21 +508,16 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
             return (
               <div
                 key={q.id}
-                role="button"
-                tabIndex={0}
-                aria-current={active ? "true" : undefined}
-                onClick={() => handleSelectQuery(q.id)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    handleSelectQuery(q.id);
-                  }
-                }}
-                className={`group flex cursor-pointer items-start justify-between gap-2 rounded-xl px-3 py-2.5 transition-colors ${
+                className={`group flex items-start justify-between gap-2 rounded-xl px-3 py-2.5 transition-colors ${
                   active ? "bg-[#111813] text-white" : "text-[#111813] hover:bg-[#F1F3EE]"
                 }`}
               >
-                <div className="min-w-0">
+                <button
+                  type="button"
+                  aria-current={active ? "true" : undefined}
+                  onClick={() => handleSelectQuery(q.id)}
+                  className="min-w-0 flex-1 cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9FE870] focus-visible:rounded-lg"
+                >
                   <div className="flex items-center gap-1.5">
                     <span
                       role="img"
@@ -539,7 +542,7 @@ export function TsQueryStudio({ queries, datasets, onDataChanged, onNotify }: Ts
                     <span className="truncate">{q.targetTable}</span>
                     {q.lastRowCount != null && <span>· {q.lastRowCount} rows</span>}
                   </div>
-                </div>
+                </button>
                 <ConfirmButton
                   ariaLabel={`Delete query ${q.name}`}
                   title="Delete query"
